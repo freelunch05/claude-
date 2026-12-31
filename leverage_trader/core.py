@@ -9,6 +9,11 @@ def opposite(side):
     return SELL if side == BUY else BUY
 
 
+def leverage_of(base, hedge_ratio):
+    """hedge_ratio: 본주 대비 반대 방향 마이크로의 비율 (0.3 = 본주 1에 마이크로 3)."""
+    return base * (1 - hedge_ratio) / (1 + hedge_ratio)
+
+
 @dataclass(frozen=True)
 class Plan:
     """본주 선물 main_qty 계약 + 반대 방향 마이크로 micro_qty 계약."""
@@ -48,13 +53,11 @@ class Plan:
 
     @property
     def leverage(self):
-        """본주 증거금 기준: 5배, 본주 1 / 마이크로 3 -> 5 x 7/10 = 3.5배."""
-        return self.base_leverage * (1 - self.hedge_ratio)
+        """순 익스포저 / 전체 증거금(본주 + 마이크로, 상계 없음).
 
-    @property
-    def leverage_on_total_margin(self):
-        """마이크로 증거금이 상계 없이 따로 묶일 때, 묶인 돈 전체 기준."""
-        return self.leverage / (1 + self.hedge_ratio)
+        5배, 본주 1 / 마이크로 3 -> 5 x 0.7 / 1.3 = 2.69배.
+        """
+        return leverage_of(self.base_leverage, self.hedge_ratio)
 
     @property
     def net_tick_value(self):

@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget)
 
 from broker import KiwoomBroker, Order, SimBroker
-from core import BUY, SELL, Plan, opposite
+from core import BUY, SELL, Plan, leverage_of, opposite
 
 SETTINGS_FILE = Path(__file__).with_name("settings.ini")
 DEFAULT_TICKERS = ["NVDA", "TSLA"]
@@ -380,17 +380,17 @@ class Window(QWidget):
         self.price.setEnabled(self.price_mode.currentIndex() == MANUAL)
         for n in range(10):
             self.leverage_group.button(n).setText(
-                f"{dec(self.base) * (10 - n) / 10:.2f}".rstrip("0").rstrip(".") + "배")
+                f"{leverage_of(dec(self.base), Decimal(n) / 10):.2f}배\n마이크로 {n}")
 
         p = self.plan(BUY)
         self.big_leverage.setText(f"{p.leverage:.2f}배")
         self.sub_leverage.setText(
             f"본주 {p.main_qty} : 마이크로 {p.micro_qty} 반대\n"
-            f"마이크로 증거금 포함 시 {p.leverage_on_total_margin:.2f}배")
+            f"전체 증거금 약 ${p.margin:,.0f} 기준")
         self.big_exposure.setText(f"${p.net_exposure:,.0f}")
         self.sub_exposure.setText(
             f"본주 ${p.main_exposure:,.0f} − 마이크로 ${p.micro_exposure:,.0f}\n"
-            f"{p.net_shares:.0f}주 상당, 증거금 약 ${p.margin:,.0f}")
+            f"{p.net_shares:.0f}주 상당")
         if p.total_cost is None:
             self.big_cost.setText(f"${p.fees:.2f}+")
             self.sub_cost.setText("수수료만 계산됨\n시세를 받으면 스프레드 포함")
@@ -406,8 +406,9 @@ class Window(QWidget):
         quote = self.quotes.get(self.codes()[0])
         if quote:
             text += f" (${shares * (quote[0] + quote[1]) / 2:+,.0f})"
-        if main:
-            text += f", 레버리지 {dec(self.base) * shares / (main * 100):.2f}배"
+        margin_shares = abs(main) * 100 + abs(micro) * 10
+        if margin_shares:
+            text += f", 레버리지 {dec(self.base) * abs(shares) / margin_shares:.2f}배"
         self.position.setText(text + "  ※ 이 프로그램에서 낸 주문만")
 
         busy = self.has_open_orders()

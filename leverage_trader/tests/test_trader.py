@@ -24,9 +24,10 @@ def plan(**changes):
     return Plan(**{**values, **changes})
 
 
-def test_users_example():
-    assert plan().leverage == D("3.5")
-    assert plan(main_qty=2, micro_qty=6).leverage == D("3.5")
+def test_leverage_includes_micro_margin():
+    assert round(plan().leverage, 2) == D("2.69")
+    assert round(plan(main_qty=2, micro_qty=6).leverage, 2) == D("2.69")
+    assert plan(micro_qty=0).leverage == 5
 
 
 def test_costs():
@@ -42,7 +43,7 @@ def test_exposure():
     assert (p.main_exposure, p.micro_exposure) == (18000, 5400)
     assert (p.net_exposure, p.net_shares) == (12600, 70)
     assert p.margin == D(4680)
-    assert round(p.leverage_on_total_margin, 4) == round(p.net_exposure / p.margin, 4)
+    assert round(p.margin * p.leverage, 6) == p.net_exposure
 
 
 def test_rejects_bad_plans():
@@ -131,7 +132,7 @@ def test_sell_and_leverage_button(window):
     w = window(broker)
     w.main_qty.setValue(2)
     w.leverage_group.button(5).click()
-    assert w.big_leverage.text() == "2.50배"
+    assert w.big_leverage.text() == "1.67배"
     w.side_buttons[SELL].click()
     main, micro = (c[1] for c in broker.ocx.calls)
     assert (main[3], main[5], micro[3], micro[5]) == (1, 2, 2, 10)
@@ -168,7 +169,7 @@ def test_filled_position_reports_actual_leverage(window):
     assert w.warning.text()
     micro.filled, micro.done = 3, True
     w.show_orders()
-    assert "순 +70주" in w.position.text() and "3.50배" in w.position.text()
+    assert "순 +70주" in w.position.text() and "2.69배" in w.position.text()
     assert not w.warning.text()
 
 
