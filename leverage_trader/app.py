@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget)
 
 from broker import KiwoomBroker, Order, SimBroker
-from core import BUY, SELL, Plan, leverage_of, opposite
+from core import BUY, SELL, Plan, Position, leverage_of, opposite
 
 SETTINGS_FILE = Path(__file__).with_name("settings.ini")
 DEFAULT_TICKERS = ["NVDA", "TSLA"]
@@ -67,6 +67,16 @@ def label(name="", text=""):
     return widget
 
 
+def make_table(headers, height):
+    table = QTableWidget(0, len(headers))
+    table.setHorizontalHeaderLabels(headers)
+    table.verticalHeader().hide()
+    table.setEditTriggers(QTableWidget.NoEditTriggers)
+    table.horizontalHeader().setStretchLastSection(True)
+    table.setFixedHeight(height)
+    return table
+
+
 class Window(QWidget):
     def __init__(self, settings=None):
         super().__init__()
@@ -74,7 +84,9 @@ class Window(QWidget):
         self.settings = settings or QSettings(str(SETTINGS_FILE), QSettings.IniFormat)
         self.broker = None
         self.ticker = ""
-        self.quotes = {}
+        self.quotes = {}  # 주문에 쓰는 시세. 종목을 바꾸거나 끊기면 비운다.
+        self.marks = {}  # 잔고 평가용 마지막 시세
+        self.sent = []  # 이번 실행에서 보낸 모든 주문
         self.active = []
         self.micro_per_main = 3
         self._build()
@@ -169,12 +181,10 @@ class Window(QWidget):
             figures.addWidget(big, 1, column)
             figures.addWidget(sub, 2, column)
             figures.setColumnStretch(column, 1)
-        self.position = QLabel()
         self.problems = label("warning")
         figure_box = QGroupBox("익스포저")
         figure_layout = QVBoxLayout(figure_box)
         figure_layout.addLayout(figures)
-        figure_layout.addWidget(self.position)
         figure_layout.addWidget(self.problems)
 
         # 4. 주문
@@ -196,13 +206,13 @@ class Window(QWidget):
         order_row.addWidget(self.cancel_btn, 1)
 
         self.warning = label("warning")
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(
-            ["종목", "방향", "수량", "가격", "체결", "상태"])
-        self.table.verticalHeader().hide()
-        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setFixedHeight(100)
+        self.balance = make_table(
+            ["종목", "방향", "본주", "마이크로", "순 익스포저", "레버리지",
+             "왕복 거래비용"], 95)
+        self.balance.setColumnWidth(4, 190)
+        balance_box = QGroupBox("잔고 (이 프로그램에서 체결된 주문만)")
+        QVBoxLayout(balance_box).addWidget(self.balance)
+        self.table = make_table(["종목", "방향", "수량", "가격", "체결", "상태"], 100)
 
         self.base = money_box(5, 2, 100, 0.5)
         self.base.setMinimum(0.01)
@@ -225,9 +235,10 @@ class Window(QWidget):
             layout.addWidget(w)
         layout.addLayout(order_row)
         layout.addWidget(self.warning)
+        layout.addWidget(balance_box)
         layout.addWidget(self.table)
         layout.addLayout(bottom)
-        self.resize(860, 800)
+        self.resize(860, 900)
 
         self.price_mode.currentIndexChanged.connect(self.refresh)
         for box in (self.main_qty, self.price):
@@ -336,11 +347,15 @@ class Window(QWidget):
         if self.broker and any(codes):
             for prefix, code in zip("SX", codes):
                 self.settings.setValue(f"{self.ticker}/{prefix}", code)
-            self.broker.subscribe([c for c in codes if c])
+            # 다른 종목을 보고 있어도 보유 종목의 익스포저가 계속 갱신되게 한다.
+            held = self.positions()
+            mains = [o.code for o in self.sent if o.tag[0] == "M" and o.ticker in held]
+            wanted = dict.fromkeys(c for c in (*codes, *mains) if c)
+            self.broker.subscribe(list(wanted))
         self.refresh()
 
     def on_quote(self, code, bid, ask):
-        self.quotes[code] = (bid, ask)
+        self.quotes[code] = self.marks[code] = (bid, ask)
         self.refresh()
 
     # ---------- 계산 ----------
@@ -365,13 +380,39 @@ class Window(QWidget):
             self.order_price(side), dec(self.base), dec(self.main_fee),
             dec(self.micro_fee), bid, ask)
 
-    def filled_position(self):
-        """이 프로그램에서 체결된 현재 종목의 순계약 수 (본주, 마이크로)."""
-        totals = dict.fromkeys(self.codes(), 0)
-        for order in self.broker.orders.values() if self.broker else ():
-            if order.code in totals and order.account == self.account.currentText():
-                totals[order.code] += order.filled * (1 if order.side == BUY else -1)
-        return tuple(totals[code] for code in self.codes())
+    def positions(self):
+        """현재 계좌에서 이 프로그램으로 체결된 잔고를 종목별로 묶는다."""
+        account, held = self.account.currentText(), {}
+        for order in self.sent:
+            if order.account != account or not order.filled:
+                continue
+            signed = order.filled * (1 if order.side == BUY else -1)
+            entry = held.setdefault(order.ticker, {"M": 0, "X": 0})
+            entry[order.tag[0]] += signed
+            if order.tag[0] == "M":
+                entry["code"] = order.code
+            entry["price"] = order.price
+        result = {}
+        for ticker, entry in held.items():
+            if entry["M"] or entry["X"]:
+                # 아직 시세가 없으면 마지막 체결 주문의 가격으로 표시한다.
+                bid, ask = self.marks.get(
+                    entry.get("code"), (entry["price"], entry["price"]))
+                result[ticker] = Position(
+                    entry["M"], entry["X"],
+                    Decimal(str(self.settings.value(f"{ticker}/base", 5))),
+                    dec(self.main_fee), dec(self.micro_fee), bid, ask)
+        return result
+
+    def show_positions(self):
+        positions = self.positions()
+        self.balance.setRowCount(len(positions))
+        for row, (ticker, p) in enumerate(positions.items()):
+            cells = (ticker, p.side, f"{p.main:+d}", f"{p.micro:+d}",
+                     f"{p.exposure:+,.0f}달러 ({p.shares:+d}주)",
+                     f"{p.leverage:.2f}배", f"${p.total_cost:.2f}")
+            for column, value in enumerate(cells):
+                self.balance.setItem(row, column, QTableWidgetItem(value))
 
     def refresh(self, *_):
         for code, widget in zip(self.codes(), (self.main_quote, self.micro_quote)):
@@ -400,17 +441,7 @@ class Window(QWidget):
                 f"수수료 ${p.fees:.2f} + 스프레드 ${p.spread_cost:.2f}\n"
                 f"손익분기 {p.breakeven_ticks:.1f}틱")
 
-        main, micro = self.filled_position()
-        shares = main * 100 + micro * 10
-        text = f"체결 기준: 본주 {main:+d}, 마이크로 {micro:+d}, 순 {shares:+d}주"
-        quote = self.quotes.get(self.codes()[0])
-        if quote:
-            text += f" (${shares * (quote[0] + quote[1]) / 2:+,.0f})"
-        margin_shares = abs(main) * 100 + abs(micro) * 10
-        if margin_shares:
-            text += f", 레버리지 {dec(self.base) * abs(shares) / margin_shares:.2f}배"
-        self.position.setText(text + "  ※ 이 프로그램에서 낸 주문만")
-
+        self.show_positions()
         busy = self.has_open_orders()
         errors = p.errors()
         self.problems.setText(" ".join(errors) if self.broker else "먼저 접속하세요.")
@@ -448,14 +479,16 @@ class Window(QWidget):
             self.note("종목코드를 입력하세요.")
             return
         stamp = str(time.time_ns())
-        orders = [Order("M" + stamp, account, main, side, plan.main_qty, plan.price)]
+        orders = [Order("M" + stamp, account, main, side, plan.main_qty, plan.price,
+                        self.ticker)]
         if plan.micro_qty:
             orders.append(Order("X" + stamp, account, micro, opposite(side),
-                                plan.micro_qty, plan.price))
+                                plan.micro_qty, plan.price, self.ticker))
         cautions = self.cautions(plan)
         if (self.confirm.isChecked() or cautions) and not self.ask(orders, cautions):
             return
         self.active = orders
+        self.sent += orders
         for i, order in enumerate(orders):
             if self.broker.send(order) != 0:
                 self.note(f"{order.code} 주문 {order.status}")

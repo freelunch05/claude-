@@ -158,19 +158,56 @@ def test_ticker_click_switches_codes_and_waits_for_new_quote(window):
     assert w.side_buttons[BUY].isEnabled()
 
 
-def test_filled_position_reports_actual_leverage(window):
-    broker = kiwoom()
-    w = window(broker)
+def balance(w):
+    return [[w.balance.item(r, c).text() for c in range(w.balance.columnCount())]
+            for r in range(w.balance.rowCount())]
+
+
+def fill(w, *legs):
+    for leg in legs or w.active:
+        leg.filled, leg.done = leg.qty, True
+    w.show_orders()
+
+
+def test_balance_groups_both_legs(window):
+    w = window(kiwoom())
     w.side_buttons[BUY].click()
-    main, micro = w.active
-    main.filled, main.done = 1, True
-    w.show_orders()
-    assert "순 +100주" in w.position.text() and "5.00배" in w.position.text()
-    assert w.warning.text()
-    micro.filled, micro.done = 3, True
-    w.show_orders()
-    assert "순 +70주" in w.position.text() and "2.69배" in w.position.text()
+    assert balance(w) == []
+    fill(w, w.active[0])
+    assert balance(w)[0][:4] == ["NVDA", "매수", "+1", "+0"]
+    assert balance(w)[0][5] == "5.00배" and w.warning.text()
+    fill(w)
+    assert balance(w) == [["NVDA", "매수", "+1", "-3", "+12,600달러 (+70주)",
+                           "2.69배", "$12.52"]]
     assert not w.warning.text()
+
+    # 다른 종목으로 바꿔도 잔고는 남고, 보유 종목 시세로 계속 평가된다.
+    w.ticker_buttons["TSLA"].click()
+    w.on_quote("SNVDAH27", D("189.99"), D("190.01"))
+    w.on_quote("STSLAH27", D("400.00"), D("400.02"))
+    assert balance(w)[0][4] == "+13,300달러 (+70주)"
+    w.side_buttons[SELL].click()
+    fill(w)
+    assert [row[:4] for row in balance(w)] == [
+        ["NVDA", "매수", "+1", "-3"], ["TSLA", "매도", "-1", "+3"]]
+
+    # 반대 버튼으로 청산하면 잔고에서 사라진다.
+    w.side_buttons[BUY].click()
+    fill(w)
+    assert [row[0] for row in balance(w)] == ["NVDA"]
+
+
+def test_balance_survives_reconnect(window):
+    w = window(kiwoom())
+    w.side_buttons[BUY].click()
+    fill(w)
+    w.broker.close = lambda: None
+    w.on_disconnected("끊김")
+    broker = kiwoom()
+    broker.codes_for = lambda product: CODES[product].split(";")
+    w.attach(broker)
+    w.on_connected(["ACC"])
+    assert balance(w)[0][:4] == ["NVDA", "매수", "+1", "-3"]
 
 
 def test_micro_not_sent_when_main_fails(window):

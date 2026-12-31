@@ -16,6 +16,7 @@ class Order:
     side: str
     qty: int
     price: Decimal
+    ticker: str = ""
     order_no: str = ""
     filled: int = 0
     status: str = "전송"

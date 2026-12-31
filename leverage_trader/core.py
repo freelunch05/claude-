@@ -116,3 +116,42 @@ class Plan:
         if self.total_cost is None or self.net_tick_value <= 0:
             return None
         return self.total_cost / self.net_tick_value
+
+
+@dataclass(frozen=True)
+class Position:
+    """한 종목의 본주 + 마이크로 묶음 잔고. 계약 수는 매수 +, 매도 -."""
+
+    main: int
+    micro: int
+    base_leverage: Decimal
+    main_fee: Decimal
+    micro_fee: Decimal
+    bid: Decimal
+    ask: Decimal
+
+    @property
+    def shares(self):
+        return self.main * 100 + self.micro * 10
+
+    @property
+    def _gross_shares(self):
+        return abs(self.main) * 100 + abs(self.micro) * 10
+
+    @property
+    def side(self):
+        return BUY if self.shares > 0 else SELL if self.shares < 0 else "중립"
+
+    @property
+    def exposure(self):
+        return self.shares * (self.bid + self.ask) / 2
+
+    @property
+    def leverage(self):
+        """순 익스포저 / 전체 증거금(본주 + 마이크로)."""
+        return self.base_leverage * abs(self.shares) / self._gross_shares
+
+    @property
+    def total_cost(self):
+        fees = 2 * (self.main_fee * abs(self.main) + self.micro_fee * abs(self.micro))
+        return fees + (self.ask - self.bid) * self._gross_shares
