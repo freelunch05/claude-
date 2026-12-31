@@ -21,7 +21,8 @@ class Order:
     filled: int = 0
     status: str = "전송"
     done: bool = False
-    kiwoom_fee: str = ""
+    kiwoom_fee: str = ""  # 통보받은 값 그대로
+    whole_fee: Decimal | None = None  # 한 번에 전량 체결됐을 때의 주문 수수료
     cancel_requested: bool = False
 
 
@@ -299,6 +300,9 @@ class KiwoomBroker(Broker):
         order.order_no = order.order_no or number
         if fee.strip("0."):
             order.kiwoom_fee = fee
+            # 나눠 체결되면 누적값인지 건별 값인지 알 수 없어 한 번에 체결된 것만 쓴다.
+            if not order.filled and fill_qty == order.qty and remain == 0:
+                order.whole_fee = _decimal(fee)
         if fill_qty and remain is not None and not order.cancel_requested:
             order.filled = max(order.filled, order.qty - remain)
         # 취소 후에도 미체결이 0이 되므로, 취소 요청 뒤에는 체결로 단정하지 않는다.

@@ -31,8 +31,8 @@ class Trade:
     main: int  # 체결 계약 수. 매수 +, 매도 -
     micro: int
     price: Decimal  # 주문 가격(지정가)
-    fee: Decimal  # 설정한 수수료로 계산한 편도 합계
-    kiwoom_fee: str = ""  # 키움 체결 통보로 받은 값 그대로
+    fee: Decimal  # 편도 합계($)
+    kiwoom_fee: str = ""  # 키움이 통보한 값. 비어 있으면 fee는 설정값 기준
 
 
 @dataclass(frozen=True)

@@ -366,11 +366,13 @@ def test_trade_history_is_kept_after_restart(window):
     w = window(broker)
     w.side_buttons[BUY].click()
     main, micro = w.active
-    broker.apply_chejan(main.code, "1", 1, 0, 1, "체결", "1.99")
+    broker.apply_chejan(main.code, "1", 1, 0, 1, "체결", "1.50")
     assert w.trade_table.rowCount() == 0  # 두 주문이 모두 끝나야 한 건
-    broker.apply_chejan(micro.code, "2", 3, 0, 3, "체결", "2.97")
+    broker.apply_chejan(micro.code, "2", 3, 0, 3, "체결", "1.50")
     row = [w.trade_table.item(0, c).text() for c in range(1, 8)]
-    assert row == ["NVDA", "매수", "+1", "-3", "$180.01", "$4.96", "1.99 / 2.97"]
+    assert row == ["NVDA", "매수", "+1", "-3", "$180.01", "$3.00", "키움 체결값"]
+    assert (w.main_fee.value(), w.micro_fee.value()) == (1.5, 0.5)
+    assert w.big_cost.text() == "$8.60"  # 수수료 6.00 + 스프레드 2.60
     assert window(kiwoom()).trade_table.rowCount() == 1
 
 
@@ -391,3 +393,22 @@ def test_practice_mode_end_to_end(window):
     assert w.trades.path is None and w.history.path is None
     assert len(w.history.items) == 2
     w.chart.grab()
+
+
+@pytest.mark.parametrize("events", [
+    [(2, 1, "0.50"), (0, 2, "1.50")],  # 나눠 체결: 누적인지 건별인지 모름
+    [(0, 3, "150000")],  # 달러로 볼 수 없는 값
+    [(0, 3, "")],
+    [(0, 3, "0.99")],  # 계약당 값으로 온 경우
+])
+def test_unclear_fee_does_not_change_setting(window, events):
+    broker = kiwoom()
+    w = window(broker)
+    w.leverage_group.button(app_module.MICRO_ONLY).click()
+    w.on_quote("XNVDAH27", D("179.99"), D("180.01"))
+    w.only_qty.setValue(3)
+    w.side_buttons[BUY].click()
+    for remain, filled, fee in events:
+        broker.apply_chejan("XNVDAH27", "1", 3, remain, filled, "체결", fee)
+    assert w.micro_fee.value() == 0.99
+    assert w.trade_table.item(0, 6).text() == "$2.97"

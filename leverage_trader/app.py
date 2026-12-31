@@ -208,7 +208,7 @@ class Window(QWidget):
         figures = QGridLayout()
         columns = (("레버리지", self.big_leverage, self.sub_leverage),
                    ("순 익스포저", self.big_exposure, self.sub_exposure),
-                   ("왕복 거래비용", self.big_cost, self.sub_cost))
+                   ("예상 왕복 거래비용", self.big_cost, self.sub_cost))
         for column, (title, big, sub) in enumerate(columns):
             figures.addWidget(label("caption", title), 0, column)
             figures.addWidget(big, 1, column)
@@ -241,7 +241,7 @@ class Window(QWidget):
         self.warning = label("warning")
         self.balance = make_table(
             ["종목", "방향", "본주", "마이크로", "순 익스포저", "레버리지",
-             "왕복 거래비용"], 95)
+             "예상 왕복비용"], 95)
         for column in range(6):
             self.balance.setColumnWidth(column, 180 if column == 4 else 90)
         balance_box = QGroupBox("잔고 (이 프로그램에서 체결된 주문만)")
@@ -251,8 +251,8 @@ class Window(QWidget):
         self.main_fee = money_box(float(self.settings.value("main_fee", 1.99)))
         self.micro_fee = money_box(float(self.settings.value("micro_fee", 0.99)))
         setup = QFormLayout()
-        setup.addRow("본주 편도 수수료($/계약)", self.main_fee)
-        setup.addRow("마이크로 편도 수수료($/계약)", self.micro_fee)
+        setup.addRow("본주 편도 수수료($/계약, 체결되면 키움 값으로 자동 변경)", self.main_fee)
+        setup.addRow("마이크로 편도 수수료($/계약, 체결되면 키움 값으로 자동 변경)", self.micro_fee)
         setup_box = QGroupBox("설정 (자동 저장)")
         setup_box.setLayout(setup)
         self.status = label("caption")  # 마지막 안내 한 줄
@@ -314,7 +314,7 @@ class Window(QWidget):
     def _build_trades(self):
         self.trade_table = make_table(
             ["일시", "종목", "방향", "본주", "마이크로", "주문가격",
-             "편도 수수료(계산)", "키움 통보 수수료"])
+             "편도 수수료", "수수료 기준"])
         for column, width in enumerate((160, 70, 60, 70, 80, 90, 130)):
             self.trade_table.setColumnWidth(column, width)
         page = QWidget()
@@ -481,7 +481,27 @@ class Window(QWidget):
             self.pending_labels.append(f"{filled[0].ticker} {legs}")
             self.funds_timer.start(1500)
 
+    def learn_fee(self, order):
+        """키움이 통보한 수수료를 계약당 값으로 바꿔 이후 계산에 쓴다. 성공하면 True."""
+        if order.whole_fee is None:
+            return False
+        box = self.main_fee if order.tag[0] == "M" else self.micro_fee
+        name = "본주" if order.tag[0] == "M" else "마이크로"
+        if order.whole_fee == dec(box):  # 이미 계약당 값으로 온 경우
+            return True
+        fee = abs(order.whole_fee) / order.qty
+        if not Decimal("0.1") <= fee <= 20:  # 단위가 달러가 아닌 것으로 보인다
+            self.note(f"키움 {name} 수수료 값({order.kiwoom_fee})이 이상해 "
+                      "설정값을 그대로 씁니다.")
+            return False
+        old = dec(box)
+        box.setValue(float(fee))
+        if dec(box) != old:
+            self.note(f"{name} 편도 수수료를 키움 값으로 변경: ${old} → ${dec(box)}")
+        return True
+
     def add_trade(self, filled):
+        learned = [self.learn_fee(order) for order in filled]
         counts, fee = {"M": 0, "X": 0}, Decimal(0)
         for order in filled:
             kind = order.tag[0]
@@ -490,7 +510,7 @@ class Window(QWidget):
         self.trades.add(Trade(
             datetime.now().isoformat(timespec="seconds"), filled[0].account,
             filled[0].ticker, counts["M"], counts["X"], filled[0].price, fee,
-            " / ".join(o.kiwoom_fee for o in filled if o.kiwoom_fee)))
+            " / ".join(o.kiwoom_fee for o in filled) if all(learned) else ""))
         self.show_trades()
 
     def show_trades(self):
@@ -501,7 +521,7 @@ class Window(QWidget):
                      BUY if t.main * 10 + t.micro > 0 else SELL,
                      f"{t.main:+d}" if t.main else "-",
                      f"{t.micro:+d}" if t.micro else "-",
-                     f"${t.price}", f"${t.fee:.2f}", t.kiwoom_fee or "-")
+                     f"${t.price}", f"${t.fee:.2f}", "키움 체결값" if t.kiwoom_fee else "설정값")
             for column, value in enumerate(cells):
                 self.trade_table.setItem(i, column, QTableWidgetItem(value))
 
