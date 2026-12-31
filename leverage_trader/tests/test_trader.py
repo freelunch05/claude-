@@ -795,3 +795,70 @@ def test_closing_updates_entry_margin(window):
     w.side_buttons[SELL].click()
     fill(w)
     assert total("0.00") == [] and not w.entry.items
+
+
+def test_click_balance_pick_price_and_close_everything(window):
+    broker = kiwoom()
+    w = window(broker)
+    broker.positions.emit("ACC", [
+        ("SNVDAH27", 1, D("180.00")), ("XNVDAH27", -3, D("180.00")),
+        ("STSLAH27", -2, D("400.00"))])
+    assert not w.close_btn.isEnabled()
+    w.balance.cellClicked.emit(1, 0)  # 다른 종목이면 그 종목 화면으로 바뀐다
+    assert w.ticker == "TSLA" and w.closing == ("TSLA", "H27")
+    w.balance.cellClicked.emit(0, 0)
+    w.on_quote("SNVDAH27", D("181.00"), D("181.02"))
+    assert w.ticker == "NVDA" and not w.close_btn.isEnabled()  # 가격을 아직 안 골랐다
+    w.on_depth("SNVDAH27", [(D("181.02"), 5)], [(D("181.00"), 5)])
+    w.books[0].cellClicked.emit(5, 2)
+    assert "본주 1 매도 + 마이크로 3 매수" in w.close_btn.text() and "181.00" in w.close_btn.text()
+    assert not any(b.isEnabled() for b in w.side_buttons.values())
+    w.close_btn.click()
+    assert [(o.code, o.side, o.qty, o.price) for o in w.active] == [
+        ("SNVDAH27", SELL, 1, D("181.00")), ("XNVDAH27", BUY, 3, D("181.00"))]
+    w.close_btn.click()  # 두 번 눌러도 한 번만 나간다
+    assert len(w.sent) == 2 and not w.close_btn.isEnabled()
+    fill(w)
+    assert [r[0] for r in balance(w)] == ["TSLA H27"]
+
+
+def test_closing_selection_is_cleared(window):
+    broker = kiwoom()
+    w = window(broker)
+    broker.positions.emit("ACC", [("SNVDAH27", 1, D("180.00"))])
+    w.balance.cellClicked.emit(0, 0)
+    w.on_quote("SNVDAH27", D("181.00"), D("181.02"))
+    w.price.setValue(181)
+    assert w.close_btn.isEnabled()
+    w.ticker_buttons["TSLA"].click()
+    assert w.closing is None and not w.close_btn.isEnabled()
+    w.balance.cellClicked.emit(0, 0)
+    w.price.setValue(181)
+    broker.positions.emit("ACC", [])  # 그사이 영웅문에서 청산
+    w.close_btn.click()
+    assert not w.sent and balance(w) == []
+
+
+def test_entry_buttons_return_after_cancelling_close(window):
+    w = window(kiwoom())
+    w.broker.positions.emit("ACC", [("SNVDAH27", 1, D("180.00"))])
+    w.balance.cellClicked.emit(0, 0)
+    w.on_quote("SNVDAH27", D("181.00"), D("181.02"))
+    assert not w.side_buttons[BUY].isEnabled()
+    w.balance.cellClicked.emit(0, 0)
+    assert w.side_buttons[BUY].isEnabled() and w.closing is None
+
+
+def test_stale_balance_answer_is_asked_again(window):
+    broker = kiwoom()
+    w = window(broker)
+    old = [("SNVDAH27", 1, D("180.00"))]
+    broker.positions.emit("ACC", old)
+    w.balance.cellClicked.emit(0, 0)
+    w.price.setValue(180)
+    w.on_quote("SNVDAH27", D("180.00"), D("180.02"))
+    w.request_positions()
+    w.close_btn.click()
+    fill(w)
+    broker.positions.emit("ACC", old)  # 청산 전에 요청한 답이 늦게 왔다
+    assert balance(w) == []
