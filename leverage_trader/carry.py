@@ -20,6 +20,8 @@ from contracts import month_order, product_code
 
 YAHOO = "https://query1.finance.yahoo.com/v8/finance/chart/"
 FEDINVEST = "https://www.treasurydirect.gov/GA-FI/FedInvest/selectSecurityPriceDate"
+SECURITIES = ("https://www.treasurydirect.gov/TA_WS/securities/search?format=json&type=Note"
+              "&dateFieldName=maturityDate&startDate={}&endDate={}")
 CURVE = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml"
          "?data=daily_treasury_yield_curve&field_tdr_date_value_month=")
 FAILURES = (URLError, OSError, ValueError, KeyError, TypeError, IndexError, ArithmeticError)
@@ -27,15 +29,19 @@ FAILURES = (URLError, OSError, ValueError, KeyError, TypeError, IndexError, Arit
 
 @dataclass(frozen=True)
 class Bond:
-    name: str
     symbol: str
     shortest: int  # 인도 가능한 잔존 만기(개월): shortest 이상 longest 미만
     longest: int
-    margin: int  # 1계약 유지증거금($). 2026년 12월 웹 검색에 나온 공개값
+    original: int  # 발행 때 만기의 최대(년)
+    tenor: int  # 가격을 다른 출처와 대조할 때 쓰는 만기(년)
+    index: str  # 같은 만기의 Cboe 수익률 지수. 없으면 재무부 공시 금리와만 대조한다
 
 
-# CME 규정: 30년 국채선물은 잔존 15~25년, 울트라는 25년 이상. 계약 금액은 가격 x 1000달러.
-BONDS = (Bond("미국채 30년", "ZB", 180, 300, 3700), Bond("미국채 울트라", "UB", 300, 999, 5150))
+# CME 규정(18, 19, 20, 21, 40장). 2년과 5년은 5년 3개월 이하로 발행된 국채만 인도할 수 있다.
+BONDS = (Bond("ZT", 21, 25, 5, 2, ""), Bond("ZF", 50, 64, 5, 5, "%5EFVX"),
+         Bond("ZN", 78, 96, 10, 10, "%5ETNX"), Bond("ZB", 180, 300, 30, 30, "%5ETYX"),
+         Bond("UB", 300, 999, 30, 30, "%5ETYX"))
+SHORT = ("ZT", "ZF")  # 전환계수를 1개월 단위로 구하고, 인도가 다음 달 초까지인 종목
 
 
 @dataclass(frozen=True)
@@ -152,7 +158,10 @@ def coupon_dates(maturity, on):
     months = 0
     while add_months(maturity, months) > on:
         months -= 6
-    return add_months(maturity, months), add_months(maturity, months + 6)
+    dates = add_months(maturity, months), add_months(maturity, months + 6)
+    if (maturity + timedelta(1)).day == 1:  # 월말 만기 국채는 이자도 월말에 준다
+        dates = tuple(add_months(d.replace(day=1), 1) - timedelta(1) for d in dates)
+    return dates
 
 
 def accrued(coupon, maturity, on):
@@ -175,11 +184,11 @@ def bond_yield(coupon, maturity, price, on):
     return low * 100
 
 
-def conversion_factor(coupon, maturity, first):
+def conversion_factor(coupon, maturity, first, monthly=False):
     """CME 전환계수: 인도월 첫날 기준 6% 수익률이 되는 가격(1달러당)."""
     months = (maturity.year - first.year) * 12 + maturity.month - first.month
     years, rest = divmod(months, 12)
-    rest = rest // 3 * 3
+    rest = rest if monthly else rest // 3 * 3
     v = rest if rest < 7 else rest - 6
     a, b = 1.03 ** (-v / 6), coupon / 2 * (6 - v) / 6
     c = 1.03 ** -(2 * years + (rest >= 7))
@@ -194,7 +203,7 @@ def delivery_month(on):
     return first
 
 
-def cheapest(bonds, future, first, on, shortest, longest):
+def cheapest(bonds, future, first, on, shortest, longest, monthly=False):
     """(숨은 조달 금리 %, 쿠폰, 만기, 현물가, 만기 수익률 %, 남은 날) 중 조달 금리가 가장 높은 채권."""
     settle = on + timedelta(1)
     while settle.weekday() > 4:
@@ -202,13 +211,17 @@ def cheapest(bonds, future, first, on, shortest, longest):
     last = add_months(first, 1) - timedelta(1)
     while last.weekday() > 4:
         last -= timedelta(1)
+    for _ in range(3 if monthly else 0):  # 셋째 영업일
+        last += timedelta(1)
+        while last.weekday() > 4:
+            last += timedelta(1)
     days, best = (last - settle).days, None
     for coupon, maturity, price in bonds:
         months = (maturity.year - first.year) * 12 + maturity.month - first.month
         if not shortest <= months < longest:
             continue
         paid = price + accrued(coupon, maturity, settle)
-        gain = (future * conversion_factor(coupon, maturity, first)
+        gain = (future * conversion_factor(coupon, maturity, first, monthly)
                 + accrued(coupon, maturity, last) - paid)
         money = paid * days / 365
         payday = coupon_dates(maturity, settle)[1]
@@ -224,15 +237,15 @@ def cheapest(bonds, future, first, on, shortest, longest):
 
 
 def parse_prices(page):
-    """재무부 FedInvest 표에서 [(쿠폰, 만기, 마감가)]. 마감가가 아직 없는 날은 빈 목록."""
+    """재무부 FedInvest 표에서 [(쿠폰, 만기, 마감가, CUSIP)]. 마감가가 아직 없는 날은 빈 목록."""
     found = []
     for row in re.findall(r"<tr.*?</tr>", page, re.S):
         cells = [html.unescape(re.sub("<[^>]+>", "", c)).strip()
                  for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, re.S)]
-        if len(cells) == 8 and cells[1] == "MARKET BASED BOND" and float(cells[7]) > 0:
+        if len(cells) == 8 and cells[1] in ("MARKET BASED BOND", "MARKET BASED NOTE") and float(cells[7]) > 0:
             month, day, year = map(int, cells[3].split("/"))
             found.append((float(cells[2].rstrip("%")) / 100, date(year, month, day),
-                          float(cells[7])))
+                          float(cells[7]), cells[0]))
     return found
 
 
@@ -247,15 +260,16 @@ def treasury_prices(on):
 
 
 def treasury_curve(on):
-    """{날짜: (3개월 금리, 30년 금리)}."""
+    """{날짜: {0: 3개월 금리, 2: 2년, 5: 5년, 10: 10년, 30: 30년}}."""
     found = {}
     for month in (on, add_months(on.replace(day=1), -1)):
         for entry in http(CURVE + f"{month:%Y%m}").split("<entry>")[1:]:
             day = re.search(r"NEW_DATE[^>]*>(\d{4}-\d\d-\d\d)", entry)
-            rates = [re.search(rf"<d:{key}[^>]*>([\d.]+)<", entry)
-                     for key in ("BC_3MONTH", "BC_30YEAR")]
-            if day and all(rates):
-                found[day[1]] = tuple(float(r[1]) for r in rates)
+            rates = {years: re.search(rf"<d:{key}[^>]*>([\d.]+)<", entry) for years, key in (
+                (0, "BC_3MONTH"), (2, "BC_2YEAR"), (5, "BC_5YEAR"), (10, "BC_10YEAR"),
+                (30, "BC_30YEAR"))}
+            if day and all(rates.values()):
+                found[day[1]] = {years: float(r[1]) for years, r in rates.items()}
     return found
 
 
@@ -265,62 +279,88 @@ def daily(symbol, kind):
             for t, c in bars.items()}
 
 
-def bond_day(bonds, on, cboe, curve, futures, first):
-    """하루치 계산. 30년물 수익률이 출처 세 곳에서 0.05%p 안으로 맞지 않으면 버린다."""
-    coupon, maturity, price = max(bonds, key=lambda b: b[1])
-    own = bond_yield(coupon, maturity, price, on + timedelta(1))
-    if max(own, cboe, curve[1]) - min(own, cboe, curve[1]) > 0.05:
+def original_terms(first):
+    """{CUSIP: 발행 때 만기(년)}. 2년물과 5년물에 섞인 옛 7년, 10년 국채를 가려낸다."""
+    found = {}
+    for months, span in ((21, 4), (50, 14)):
+        start = add_months(first, months)
+        url = SECURITIES.format(*(f"{d:%m/%d/%Y}" for d in (start, add_months(start, span))))
+        for note in json.loads(http(url)):
+            found[note["cusip"]] = int(note["originalSecurityTerm"].split("-")[0])
+    return found
+
+
+def bond_day(bond, prices, on, checks, bill, future, first, terms):
+    """하루치 계산. 같은 만기의 수익률이 다른 출처와 0.05%p 안으로 맞지 않으면 버린다."""
+    target = add_months(on, bond.tenor * 12)
+    kept = [p for p in prices if bond.symbol not in SHORT or terms.get(p[3], 99) <= bond.original]
+    coupon, maturity, price, _ = min(kept, key=lambda p: abs((p[1] - target).days))
+    checks = [bond_yield(coupon, maturity, price, on + timedelta(1)), *checks]
+    if max(checks) - min(checks) > 0.05:
         raise ValueError("출처마다 채권 가격이 다르다")
-    result = {"check": [own, cboe, curve[1]], "bill": curve[0], "first": first.isoformat()}
-    for bond in BONDS:
-        repo, coupon, maturity, price, ytm, days = cheapest(
-            bonds, futures[bond.symbol], first, on, bond.shortest, bond.longest)
-        result[bond.symbol] = [repo - ytm, price, futures[bond.symbol], days, coupon * 100,
-                               maturity.isoformat(), repo, ytm,
-                               conversion_factor(coupon, maturity, first)]
-    return result
+    monthly = bond.symbol in SHORT
+    repo, coupon, maturity, price, ytm, days = cheapest(
+        [p[:3] for p in kept], future, first, on, bond.shortest, bond.longest, monthly)
+    return {"rate": repo - ytm, "safe": bill - ytm, "price": price, "future": future,
+            "days": days, "coupon": coupon * 100, "maturity": maturity.isoformat(),
+            "factor": conversion_factor(coupon, maturity, first, monthly), "check": checks}
 
 
 def fetch_bonds(cache, today=None):
-    """최근 5거래일을 계산해 {날짜: 결과}로 돌려준다. 이미 계산한 날은 다시 받지 않는다."""
+    """최근 5거래일을 계산해 {날짜: {"first", 종목: 결과}}로 돌려준다. 계산한 날은 다시 받지 않는다."""
     today = today or date.today()
     first = delivery_month(today)
     part = f"{'FGHJKMNQUVXZ'[first.month - 1]}{first.year % 100:02d}"
     try:
         futures = {b.symbol: daily(f"{b.symbol}{part}.CBT", "FUTURE") for b in BONDS}
-        cboe, curve = daily("%5ETYX", "INDEX"), treasury_curve(today)
+        indexes = {name: daily(name, "INDEX") for name in {b.index for b in BONDS if b.index}}
+        curve = treasury_curve(today)
     except FAILURES:
         return cache
-    kept = {}
-    for day in sorted(set(cboe) & set(curve) & set.intersection(*map(set, futures.values())),
-                      reverse=True)[:8]:
-        if cache.get(day, {}).get("first") == first.isoformat():
-            kept[day] = cache[day]
+    kept, terms = {}, None
+    for day in sorted(set(curve) & set.intersection(
+            *map(set, futures.values()), *map(set, indexes.values())), reverse=True)[:8]:
+        old = cache.get(day, {})
+        if old.get("first") == first.isoformat() and all(b.symbol in old for b in BONDS):
+            kept[day] = old
         else:
             try:
                 on = date.fromisoformat(day)
-                bonds = treasury_prices(on)
-                if bonds:
-                    kept[day] = bond_day(bonds, on, cboe[day], curve[day],
-                                         {s: f[day] for s, f in futures.items()}, first)
+                prices = treasury_prices(on)
+                if not prices:
+                    continue
+                terms = terms or original_terms(first)
             except FAILURES:
                 continue
+            result = {"first": first.isoformat()}
+            for bond in BONDS:
+                checks = [indexes[bond.index][day]] if bond.index else []
+                try:
+                    result[bond.symbol] = bond_day(
+                        bond, prices, on, [*checks, curve[day][bond.tenor]], curve[day][0],
+                        futures[bond.symbol][day], first, terms)
+                except FAILURES:
+                    continue
+            kept[day] = result
         if len(kept) == 5:
             break
     return kept or cache
 
 
-def bond_cost(bond, days):
+def bond_cost(symbol, days):
     """최근 거래일들의 평균. 하루 값은 마감 시각 차이로 흔들려 그대로 쓰지 않는다."""
-    if not days:
+    found = {day: values[symbol] for day, values in days.items()
+             if isinstance(values.get(symbol), dict)}
+    if not found:
         return None
-    latest = max(days)
-    rates = [d[bond.symbol][0] for d in days.values()]
+    latest = max(found)
+    last, rates = found[latest], [d["rate"] for d in found.values()]
+    rate, safe = sum(rates) / len(rates), last["safe"]
+    good = len(rates) >= 3 and abs(rate - safe) <= 1.5
     # 인도할 국채를 고를 권리가 매도자에게 있어 실제 가격 비교는 이자가 더 유리해 보인다.
-    _, price, future, left, coupon, maturity, _, _, factor = days[latest][bond.symbol]
-    rate, simple = sum(rates) / len(rates), days[latest]["bill"] - days[latest]["check"][0]
-    good = len(rates) >= 3 and abs(rate - simple) <= 1.5
-    check = (f"국채 수익률 3곳 {' / '.join(f'{c:.2f}' for c in days[latest]['check'])}% 일치"
+    check = (f"국채 수익률 {len(last['check'])}곳 {' / '.join(f'{c:.2f}' for c in last['check'])}% 일치"
              + ("" if good else " (참고만)"))
-    return Cost(price / factor, future, f"{latest[5:]} 마감", left, rate, check, good, simple,
-                f"{coupon:g}% {maturity[:4]}년 {int(maturity[5:7])}월 만기, 실제 ${price:.2f}")
+    return Cost(last["price"] / last["factor"], last["future"], f"{latest[5:]} 마감", last["days"],
+                rate, check, good, safe,
+                f"{last['coupon']:g}% {last['maturity'][:4]}년 {int(last['maturity'][5:7])}월 만기, "
+                f"실제 ${last['price']:.2f}")

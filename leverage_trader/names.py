@@ -2,7 +2,7 @@
 import re
 from datetime import date
 
-from contracts import MONTHS, month_order, split_code
+from contracts import BONDS, MONTHS, month_order, split_code
 
 NAMES = {
     "NVDA": "엔비디아", "TSLA": "테슬라", "AAPL": "애플", "MSFT": "마이크로소프트",
@@ -24,10 +24,16 @@ NAMES = {
     "BA": "보잉", "CAT": "캐터필러", "GE": "GE에어로스페이스", "HON": "허니웰",
     "LMT": "록히드마틴", "RTX": "RTX", "UPS": "UPS", "F": "포드", "GM": "GM",
     "T": "AT＆T", "VZ": "버라이즌", "TMUS": "T모바일", "CMCSA": "컴캐스트",
-    "NEM": "뉴몬트", "LIN": "린데",
+    "NEM": "뉴몬트", "LIN": "린데", "ZT": "미국채 2년", "ZF": "미국채 5년", "ZN": "미국채 10년",
+    "ZB": "미국채 30년", "UB": "미국채 울트라",
 }
-CODE = re.compile(rf"(?<![A-Za-z0-9])[SX][A-Z][A-Z0-9]{{3}}[{MONTHS}]\d{{1,2}}(?![A-Za-z0-9])")
+CODE = re.compile(rf"(?<![A-Za-z0-9])(?:[SX][A-Z][A-Z0-9]{{3}}|{'|'.join(BONDS)})[{MONTHS}]\d{{1,2}}(?![A-Za-z0-9])")
 STORED = re.compile(rf"(?<![A-Za-z0-9])([A-Z][A-Z0-9]*) ([{MONTHS}]\d{{1,2}})(?![A-Za-z0-9])")
+
+
+def leg_kind(ticker, kind):
+    """주문 다리 이름. 국채는 마이크로가 없어 구분하지 않는다."""
+    return "선물" if ticker in BONDS else "본주" if kind == "M" else "마이크로"
 
 
 def stock_name(ticker):
@@ -67,6 +73,8 @@ def leg_name(code):
     if not parts:
         return "선택한 선물"
     kind, ticker, part = parts
+    if ticker in BONDS:
+        return contract_name(ticker, part)
     return f"{'본주' if kind == 'S' else '마이크로'} {contract_name(ticker, part)}"
 
 

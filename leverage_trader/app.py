@@ -5,12 +5,12 @@ import sys
 import threading
 import time
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
 from PyQt5.QtCore import QSettings, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor
+from PyQt5.QtGui import QColor, QValidator
 from PyQt5.QtWidgets import (
     QApplication, QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
     QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QMessageBox,
@@ -21,13 +21,16 @@ from broker import KiwoomBroker, Order, SimBroker
 from core import (
     BUY, SELL, Leg, Plan, Position, leverage_of, mark_price, opposite, traded_margin,
     traded_profit, kiwoom_profit, with_real_margin)
-from carry import BONDS, bond_cost, fetch_bonds, fetch_stock, live_stock
+from carry import bond_cost, delivery_month, fetch_bonds, fetch_stock, live_stock
 from chart import ProfitChart, money
-from contracts import month_choices, month_part, product_code, split_code
+from contracts import (
+    BONDS, MONTHS, month_choices, month_order, month_part, parse_price, price_text, product, product_code, split_code)
 from entry import EntryMargins
 from history import History, Snapshot, Store, Trade
-from margins import CME_MARGIN, whole_leverage
-from names import contract_name, find_ticker, leg_name, month_text, readable, split_label, stock_name
+from margins import DEFAULT, fetch_margins
+from names import (
+    NAMES, contract_name, find_ticker, leg_kind, leg_name, month_text, readable, split_label,
+    stock_name)
 from orderbook import OrderBook
 from rates import fetch_rate
 
@@ -100,6 +103,31 @@ def money_box(value, decimals=2, maximum=1_000_000, step=0.01):
     return box
 
 
+class PriceBox(QDoubleSpinBox):
+    """주문 가격 칸. 국채는 105'09처럼 32분의 1 단위로 보여주고 받는다."""
+
+    ticker = ""
+
+    def set_ticker(self, ticker):
+        self.ticker = ticker
+        self.setDecimals(product(ticker).decimals)
+        self.setSingleStep(float(product(ticker).tick))
+
+    def textFromValue(self, value):
+        if self.ticker in BONDS:
+            return price_text(self.ticker, Decimal(value))
+        return super().textFromValue(value)
+
+    def valueFromText(self, text):
+        return float(parse_price(text) or 0) if "'" in text else super().valueFromText(text)
+
+    def validate(self, text, position):
+        if self.ticker in BONDS and re.fullmatch(r"\d+'\d{0,3}", text):
+            return (QValidator.Acceptable if parse_price(text) else QValidator.Intermediate,
+                    text, position)
+        return super().validate(text, position)
+
+
 def dec(box):
     return Decimal(f"{box.value():.{box.decimals()}f}")
 
@@ -112,11 +140,17 @@ def label(name="", text=""):
 
 def leverage_text(value):
     """주문 전 배수. 딱 떨어지면 정수, 아니면 어림값임을 알 수 있게 '약'을 붙인다."""
+    value = round(Decimal(value), 6)
     return f"{value:.0f}배" if value == int(value) else f"약 {value:.1f}배"
 
 
 def signed_dollars(value):
     return f"{'+' if value > 0 else '-' if value < 0 else ''}${abs(value):,.2f}"
+
+
+def fill_text(ticker, average):
+    """평균 체결가."""
+    return price_text(ticker, average if ticker in BONDS else average.quantize(TICK))
 
 
 def order_state(order):
@@ -144,6 +178,7 @@ def whole_dollars(value):
 
 class Window(QWidget):
     rate_found = pyqtSignal(object, str, str)
+    margins_found = pyqtSignal(object)
     carry_found = pyqtSignal(object, object)  # (티커, 월물) 또는 "국채", 결과
 
     def __init__(self, settings=None):
@@ -168,7 +203,17 @@ class Window(QWidget):
         self.recorded = None  # 이미 기록 예약한 주문 묶음
         # 편도 수수료($/계약). 체결 통보에 키움 값이 오면 그 값으로 바뀐다.
         self.fees = {"M": Decimal(self.settings.value("fee_M", "1.99")),
-                     "X": Decimal(self.settings.value("fee_X", "0.99"))}
+                     "X": Decimal(self.settings.value("fee_X", "0.99")),
+                     "B": Decimal(self.settings.value("fee_B", "7.5"))}  # 국채
+        saved = json.loads(self.settings.value("margins", "null"))
+        self.margins, self.margins_when = saved or [DEFAULT, "2026-12-31 (저장된 값)"]
+        self.contract_margins = {}  # 종목코드 -> API가 알려준 월물별 (위탁, 유지)
+        self.prices = {}  # 티커 -> 마지막 본주 중간 호가
+        self.name_products()
+        self.margins_found.connect(self.on_margins)
+        self.margins_timer = QTimer(self)  # 켜 둔 채로도 매일 새 값이 되게 6시간마다
+        self.margins_timer.timeout.connect(self.load_margins)
+        self.margins_timer.start(21_600_000)
         self.usd_divide = 1  # 키움 달러 금액이 센트로 오면 100
         self.rate = Decimal(str(self.settings.value("rate", "0")))
         self.rate_found.connect(self.set_rate)
@@ -206,10 +251,9 @@ class Window(QWidget):
         self.funds_timer.setSingleShot(True)
         self.funds_timer.timeout.connect(self.request_funds)
         self.micro_per_main = 3
-        self.auto_base = {}  # 종목 -> 자동 계산한 본주 레버리지
         self._build()
         tickers = self.settings.value("tickers") or DEFAULT_TICKERS
-        for ticker in [tickers] if isinstance(tickers, str) else tickers:
+        for ticker in [*([tickers] if isinstance(tickers, str) else tickers), *BONDS]:
             self.add_ticker(ticker)
         self.select_ticker(next(iter(self.ticker_buttons)))
 
@@ -236,6 +280,8 @@ class Window(QWidget):
         self.new_ticker = QLineEdit()
         self.new_ticker.setPlaceholderText("종목 추가 후 Enter")
         self.new_ticker.returnPressed.connect(self.on_new_ticker)
+        self.bond_row = QHBoxLayout()
+        self.bond_row.addWidget(QLabel("국채"))
         ticker_line = QHBoxLayout()
         ticker_line.addLayout(self.ticker_row)
         ticker_line.addWidget(self.new_ticker)
@@ -252,17 +298,21 @@ class Window(QWidget):
         # 키움 종목코드는 내부에서만 쓰고 화면에 붙이지 않는다.
         self.main_code, self.micro_code = QComboBox(), QComboBox()
         self.main_quote, self.micro_quote = QLabel("-"), QLabel("-")
-        quote_grid = QGridLayout()
+        quote_grid, self.quote_titles = QGridLayout(), []
         for box in (self.main_code, self.micro_code):
             box.setEditable(True)
         for row, (name, quote) in enumerate((("본주", self.main_quote),
                                              ("마이크로", self.micro_quote))):
-            quote_grid.addWidget(QLabel(name), 0, row * 2)
+            title = QLabel(name)
+            self.quote_titles.append(title)
+            quote_grid.addWidget(title, 0, row * 2)
             quote_grid.addWidget(quote, 0, row * 2 + 1)
             quote_grid.setColumnStretch(row * 2 + 1, 1)
         ticker_box = QGroupBox("1. 종목")
         ticker_layout = QVBoxLayout(ticker_box)
+        self.bond_row.addStretch()
         ticker_layout.addLayout(ticker_line)
+        ticker_layout.addLayout(self.bond_row)
         ticker_layout.addLayout(quote_grid)
 
         # 2. 레버리지: 본주 1계약당 마이크로 0~4계약
@@ -288,10 +338,10 @@ class Window(QWidget):
         self.market_notice = label("caption")
         self.price_mode = QComboBox()
         self.price_mode.addItems(["상대호가", "내 호가", "직접 입력"])
-        self.price = money_box(0)
-        self.base = QSpinBox()  # 증권사 표시처럼 정수
-        self.base.setRange(0, 50)  # 0을 넣으면 자동으로 돌아간다
-        self.base.setToolTip("자동 계산값입니다. 직접 고치면 그 값을 쓰고, 0을 넣으면 자동으로 돌아갑니다.")
+        self.price = PriceBox()
+        self.price.setRange(0, 1_000_000)
+        self.base = QSpinBox()  # 증거금표에 없는 종목에서만 보인다
+        self.base.setRange(1, 50)
         self.base_notice = label("warning")
         base_row = QHBoxLayout()
         self.base_label = QLabel()
@@ -324,12 +374,15 @@ class Window(QWidget):
 
         # 3. 익스포저
         self.big_leverage, self.big_exposure = label("big"), label("big")
-        self.big_cost = label("big")
+        self.big_cost, self.big_margin = label("big"), label("big")
+        self.sub_margin = label("caption")
         self.sub_leverage, self.sub_exposure = label("caption"), label("caption")
         self.sub_cost = label("caption")
         figures = QGridLayout()
+        figures.setHorizontalSpacing(24)
         columns = (("레버리지", self.big_leverage, self.sub_leverage),
                    ("순 익스포저", self.big_exposure, self.sub_exposure),
+                   ("필요 증거금 (위탁)", self.big_margin, self.sub_margin),
                    ("예상 왕복 거래비용", self.big_cost, self.sub_cost))
         for column, (title, big, sub) in enumerate(columns):
             figures.addWidget(label("caption", title), 0, column)
@@ -392,6 +445,7 @@ class Window(QWidget):
         tabs.addTab(order_page, "주문")
         tabs.addTab(self._build_trades(), "거래 내역")
         tabs.addTab(self._build_assets(), "손익")
+        tabs.addTab(self._build_margins(), "증거금")
         tabs.addTab(self._build_carry(), "이자 비용")
         outer.addWidget(tabs, 1)
         outer.addWidget(self.status)
@@ -448,7 +502,7 @@ class Window(QWidget):
         for book in self.books:
             book.set_row_height(round(27 * scale))
         for table in (self.balance, self.table, self.trade_table, self.history_table,
-                      self.carry_table):
+                      self.carry_table, self.margin_table):
             table.verticalHeader().setDefaultSectionSize(round(34 * scale))
         for button in self.side_buttons.values():
             button.setFixedHeight(round(84 * scale))
@@ -521,7 +575,11 @@ class Window(QWidget):
 
     def spread_ticks(self, code):
         quote = self.quotes.get(code)
-        return None if not quote or not all(quote) else int((quote[1] - quote[0]) / TICK)
+        return None if not quote or not all(quote) else int((quote[1] - quote[0]) / self.tick_of(code))
+
+    def tick_of(self, code):
+        parts = split_code(code)
+        return product(parts[1] if parts else "").tick
 
     def market_block(self, codes):
         """시장가를 내면 안 되는 이유. 괜찮으면 빈 문자열."""
@@ -594,6 +652,18 @@ class Window(QWidget):
         layout.addWidget(self.history_table, 1)
         return page
 
+    def _build_margins(self):
+        self.margin_table = make_table(
+            ["종목", "본주 위탁", "원화", "본주 유지", "마이크로 위탁", "원화", "마이크로 유지"])
+        self.margin_info = label("caption")
+        self.margin_info.setWordWrap(True)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 6, 0, 0)
+        layout.addWidget(self.margin_info)
+        layout.addWidget(self.margin_table, 1)
+        return page
+
     def _build_carry(self):
         self.carry_table = make_table(
             ["종목", "현물 가격", "선물 가격", "기준", "만기까지", "연 이자", "레버리지",
@@ -613,23 +683,122 @@ class Window(QWidget):
     def note(self, text):
         self.status.setText(f"{time.strftime('%H:%M:%S')}  {readable(text)}")
 
-    def base_of(self, ticker):
-        """본주 레버리지(정수): 직접 넣은 값, 자동 계산값, 5배 순으로 쓴다."""
-        return int(self.settings.value(f"{ticker}/leverage", 0)) or self.auto_base.get(ticker, 5)
+    def margin_of(self, ticker, kind="M", part=None):
+        """1계약의 (위탁증거금, 유지증거금). API가 준 월물 값, 키움 증거금표 순. 없으면 None."""
+        product_name = product_code("S" if kind == "M" else "X", ticker)
+        if part is None and ticker == self.ticker:
+            part = month_part(self.codes()[0] or self.codes()[1], ticker)
+        found = self.contract_margins.get(f"{product_name}{part}") or self.margins.get(product_name)
+        return found and tuple(Decimal(str(v)) for v in found[:2])
+
+    def base_of(self, ticker, price=None, part=None):
+        """본주 레버리지 = 계약 금액 / 위탁증거금. 증거금을 모르는 종목만 직접 넣은 값(기본 5배)."""
+        margin, price = self.margin_of(ticker, part=part), price or self.prices.get(ticker)
+        if margin and price:
+            return price * product(ticker).main / margin[0]
+        return Decimal(int(self.settings.value(f"{ticker}/leverage", 0))
+                       or (25 if ticker in BONDS else 5))
+
+    def mixed_base(self, ticker, main, micro, notional, part=None):
+        """본주와 마이크로 각각의 위탁증거금을 더해 구한 배수 (계약 금액 합계 / 위탁증거금 합계)."""
+        margins = [(self.margin_of(ticker, kind, part), abs(qty))
+                   for kind, qty in (("M", main), ("X", micro)) if qty]
+        if notional and margins and all(m for m, _ in margins):
+            return notional / sum(m[0] * qty for m, qty in margins)
+        return self.base_of(ticker, part=part)
 
     def update_base(self):
-        """종목의 CME 증거금과 본주 시세로 레버리지를 자동으로 맞춘다."""
-        margin, quote = CME_MARGIN.get(self.ticker), self.quotes.get(self.codes()[0])
-        if margin and quote and all(quote):
-            self.auto_base[self.ticker] = whole_leverage(sum(quote) / 2, margin)
-        if not self.base.hasFocus() or self.base.value() == 0:
+        known = bool(self.margin_of(self.ticker))
+        self.base.setVisible(not known)
+        base = self.base_of(self.ticker)
+        if not self.base.hasFocus():
             self.base.blockSignals(True)
-            self.base.setValue(self.base_of(self.ticker))
+            self.base.setValue(int(base))
             self.base.blockSignals(False)
+        name = stock_name(self.ticker) + ("" if self.ticker in BONDS else " 본주")
+        margin = self.margin_of(self.ticker)
+        self.base_label.setText(f"{name} 레버리지(배)" if not known else
+                                f"{name} 레버리지 {leverage_text(base)}  ·  1계약 위탁증거금 "
+                                f"${margin[0]:,.0f}  ·  유지증거금 ${margin[1]:,.0f}")
+        self.base_notice.setText(
+            "" if known or int(self.settings.value(f"{self.ticker}/leverage", 0))
+            else "키움 증거금표에 없는 종목입니다. 레버리지를 직접 입력하세요 (지금은 5배로 계산)")
 
     def save_base(self, *_):
         self.settings.setValue(f"{self.ticker}/leverage", self.base.value())
         self.refresh()
+
+    # ---------- 증거금 ----------
+    def load_margins(self):
+        if self.online:
+            threading.Thread(target=lambda: self.margins_found.emit(fetch_margins()),
+                             daemon=True).start()
+
+    def on_margins(self, found):
+        if found:
+            self.margins = found
+            self.margins_when = datetime.now().strftime("%Y-%m-%d %H:%M")
+            self.settings.setValue("margins", json.dumps([found, self.margins_when]))
+            self.name_products()
+        else:
+            self.note("키움 증거금표를 받지 못해 마지막으로 받은 값을 씁니다.")
+        self.show_margins()
+        self.show_carry()
+        self.refresh()
+
+    def name_products(self):
+        """이름표에 없는 종목은 키움이 준 한글 이름을 쓴다."""
+        for code, values in self.margins.items():
+            ticker = code[1:].rstrip("0")
+            if len(values) > 2 and code[0] == "S" and len(code) == 5:
+                NAMES.setdefault(ticker, values[2])
+
+    def on_contract_margin(self, code, initial, maintenance):
+        """API의 종목정보에 월물별 증거금이 있으면 그 값을 쓴다. 표와 너무 다르면 버린다."""
+        parts = split_code(code)
+        table = parts and self.margins.get(product_code(parts[0], parts[1]))
+        if not table:
+            return
+        initial = initial or maintenance * Decimal("1.1")
+        maintenance = maintenance or initial / Decimal("1.1")
+        if Decimal("0.6") < initial / Decimal(str(table[0])) < Decimal("1.6") and initial >= maintenance:
+            self.contract_margins[code] = (initial, maintenance)
+            self.show_margins()
+            self.refresh()
+
+    def show_margins(self):
+        """전 종목의 1계약 증거금. 등록한 종목과 국채가 위에 온다."""
+        self.margin_info.setText(
+            f"키움 증거금표 기준 1계약에 필요한 돈입니다. {self.margins_when} 갱신 "
+            "(프로그램을 켤 때와 6시간마다 자동).\n위탁은 처음 주문할 때 필요한 돈, 유지는 "
+            "보유하는 동안 밑돌면 안 되는 돈입니다. 월물에 따라 실제 값과 조금 다를 수 있습니다.")
+        listed = [*self.ticker_buttons, *sorted(
+            (code[1:].rstrip("0") for code in self.margins if len(code) == 5 and code[0] == "S"),
+            key=stock_name)]
+        known = {product_code("S", t): t for t in reversed(listed)}
+        tickers = [t for t in dict.fromkeys(known[product_code("S", t)] for t in listed)
+                   if self.margin_of(t)]
+        self.margin_table.setRowCount(len(tickers))
+        for row, ticker in enumerate(tickers):
+            cells = [stock_name(ticker)]
+            for kind in "MX":
+                margin = self.margin_of(ticker, kind) if product(ticker).micro or kind == "M" else None
+                cells += ["-"] * 3 if not margin else [
+                    f"${margin[0]:,.0f}", self.won(margin[0]), f"${margin[1]:,.0f}"]
+            for column, value in enumerate(cells):
+                self.margin_table.setItem(row, column, QTableWidgetItem(value))
+
+    def won(self, dollars):
+        return f"약 {dollars * self.rate / 10000:,.0f}만원" if self.rate else "-"
+
+    def order_margin(self, plan):
+        """주문 전체의 (위탁, 유지) 증거금. 본주와 마이크로를 더한다."""
+        legs = ([("X", plan.main_qty)] if self.micro_only
+                else [("M", plan.main_qty), ("X", plan.micro_qty)])
+        margins = [(self.margin_of(self.ticker, kind), qty) for kind, qty in legs if qty]
+        if not all(m for m, _ in margins):
+            return plan.margin, None
+        return tuple(sum(m[i] * qty for m, qty in margins) for i in (0, 1))
 
     # ---------- 자산 ----------
     @property
@@ -650,21 +819,26 @@ class Window(QWidget):
         self.settings.setValue("rate", str(self.rate))
         self.settings.setValue("rate_info", f"{date} · {source}")
         self.show_funds()
+        self.show_margins()
         if first:  # 계좌 금액이 환율보다 먼저 왔으면 이제 기록한다
             self.record_assets()
 
     def start_feeds(self):
         self.online = True
         self.load_rate()
+        self.load_margins()
         self.load_all_carry()
 
     def carry_key(self, ticker):
-        """이자 비용을 볼 월물. 보고 있는 종목은 고른 월물, 나머지는 마지막에 본 월물."""
+        """이자 비용을 볼 월물. 보고 있는 종목은 고른 월물, 나머지는 마지막에 본 월물. 국채는 None."""
+        if ticker in BONDS:
+            return None
         code = (self.codes()[0] or self.codes()[1] if ticker == self.ticker
                 else self.settings.value(f"{ticker}/S", ""))
         part = month_part(code, ticker) if code else ""
         if not month_text(part):
-            part = month_part(self.codes()[0], self.ticker) if self.codes()[0] else ""
+            first = delivery_month(date.today())
+            part = f"{MONTHS[first.month - 1]}{first.year % 100:02d}"  # 다가오는 분기 월물
         return (ticker, part) if month_text(part) else None
 
     def load_all_carry(self):
@@ -724,18 +898,20 @@ class Window(QWidget):
             key = self.carry_key(ticker)
             cost = self.carry.get(key)
             if cost:
-                rows.append((contract_name(*key), cost, float(self.base_of(ticker)),
-                             cost.future * 100))
-        for bond in BONDS:
-            cost = bond_cost(bond, self.bond_days)
+                rows.append((contract_name(*key), ticker, cost, float(self.base_of(
+                    ticker, Decimal(cost.future), key[1])), cost.future * 100))
+        for ticker in BONDS:
+            cost = bond_cost(ticker, self.bond_days)
             if cost:
                 month = int(self.bond_days[max(self.bond_days)]["first"][5:7])
-                rows.append((f"{bond.name}-{month}월", cost,
-                             cost.future * 1000 / bond.margin, cost.future * 1000))
+                rows.append((f"{stock_name(ticker)}-{month}월", ticker, cost,
+                             float(self.base_of(ticker, Decimal(cost.future))),
+                             cost.future * product(ticker).main))
         self.carry_table.setRowCount(len(rows))
-        for row, (name, cost, times, amount) in enumerate(rows):
+        for row, (name, ticker, cost, times, amount) in enumerate(rows):
             cells = (name, f"${cost.spot:,.2f}" + (f" ({cost.detail})" if cost.detail else ""),
-                     f"${cost.future:,.2f}", cost.when, f"{cost.days}일",
+                     price_text(ticker, Decimal(cost.future)) if ticker in BONDS
+                     else f"${cost.future:,.2f}", cost.when, f"{cost.days}일",
                      spread(cost, 1, 1),
                      f"약 {times:.0f}배",
                      spread(cost, times, 0), spread(cost, times / 4, 1), dollars(cost, amount),
@@ -749,14 +925,16 @@ class Window(QWidget):
 
     def show_carry_line(self):
         """고른 레버리지(본주 + 마이크로)로 매수할 때의 이자 비용."""
-        cost = self.carry.get(self.carry_key(self.ticker))
+        cost = (bond_cost(self.ticker, self.bond_days) if self.ticker in BONDS
+                else self.carry.get(self.carry_key(self.ticker)))
         self.carry_line.setVisible(bool(cost))
         if cost:
             plan = self.plan(BUY)
-            whole = -cost.rate * float(plan.leverage)  # 내는 이자는 -
+            rate = cost.rate if cost.safe is None else cost.safe  # 국채는 보수적인 값
+            whole = -rate * float(plan.leverage)  # 내는 이자는 -
             quarter = whole_dollars(whole / 400 * float(plan.margin))
             self.carry_line.setText(
-                f"연 이자 {-cost.rate:+.1f}%  →  증거금 대비 연 {whole:+.1f}%, "
+                f"연 이자 {-rate:+.1f}%  →  증거금 대비 연 {whole:+.1f}%, "
                 f"3개월마다 {whole / 4:+.1f}% ({quarter})  (매수 기준, 매도는 반대)\n"
                 f"현물 ${cost.spot:,.2f} · 선물 ${cost.future:,.2f} · 만기 {cost.days}일 · {cost.when}"
                 + ("" if cost.ok else " · 두 값이 달라 참고만"))
@@ -921,7 +1099,8 @@ class Window(QWidget):
                 after = positions.get(key)
                 fills = [(o.tag[0], o.filled if o.side == BUY else -o.filled, o.average)
                          for o in filled]
-                new, old = traded_margin(before, after, fills)
+                kind = product(key[0])
+                new, old = traded_margin(before, after, fills, (kind.main, kind.micro))
                 profit += sum(self.order_profit(o, before, f) for o, f in zip(filled, fills))
                 opened, closed = opened + new, closed + old
                 exact = exact and not (new and not after.exact or old and not before.exact)
@@ -937,14 +1116,19 @@ class Window(QWidget):
             krw, usd, rate, opened, closed, exact, profit))
         self.show_history()
 
+    @staticmethod
+    def fee_key(order):
+        return "B" if order.ticker in BONDS else order.tag[0]
+
     def order_profit(self, order, before, fill):
         """주문의 손익$. 키움이 통보한 실현손익을 쓰고, 없거나 이상하면 체결가로 계산한다."""
-        computed = traded_profit(before, [fill])
+        kind = product(order.ticker)
+        computed = traded_profit(before, [fill], (kind.main, kind.micro))
         told = kiwoom_profit(order.profits, computed)
         if told is None and (computed or order.profits) and not self.practice:
             self.note("키움 실현손익이 " + ("계산과 크게 달라" if order.profits else "오지 않아")
                       + " 체결가로 계산한 손익을 기록했습니다.")
-        return (computed if told is None else told) - order.filled * self.fees[order.tag[0]]
+        return (computed if told is None else told) - order.filled * self.fees[self.fee_key(order)]
 
     def queue_trade_record(self):
         """주문 묶음이 끝나면 잠시 뒤 계좌를 다시 조회해 한 건으로 기록한다."""
@@ -955,7 +1139,7 @@ class Window(QWidget):
             self.recorded = self.active
             self.add_trade(filled)
             legs = " / ".join(
-                f"{'본주' if o.tag[0] == 'M' else '마이크로'} {o.side} {o.filled}"
+                f"{leg_kind(o.ticker, o.tag[0])} {o.side} {o.filled}"
                 for o in filled)
             self.pending.append((
                 f"{filled[0].ticker} {filled[0].month} {legs}",
@@ -966,18 +1150,18 @@ class Window(QWidget):
         """키움이 통보한 수수료를 계약당 값으로 바꿔 이후 계산에 쓴다. 성공하면 True."""
         if order.whole_fee is None:
             return False
-        name = "본주" if order.tag[0] == "M" else "마이크로"
-        if order.whole_fee == self.fees[order.tag[0]]:  # 이미 계약당 값으로 온 경우
+        name = "국채" if order.ticker in BONDS else leg_kind(order.ticker, order.tag[0])
+        if order.whole_fee == self.fees[self.fee_key(order)]:  # 이미 계약당 값으로 온 경우
             return True
         fee = abs(order.whole_fee) / order.qty
         if not Decimal("0.1") <= fee <= 20:  # 단위가 달러가 아닌 것으로 보인다
             self.note(f"키움 {name} 수수료 값({order.kiwoom_fee})이 이상해 "
                       "기존 값을 그대로 씁니다.")
             return False
-        fee, old = fee.quantize(Decimal("0.01")), self.fees[order.tag[0]]
+        fee, old = fee.quantize(Decimal("0.01")), self.fees[self.fee_key(order)]
         if fee != old:
-            self.fees[order.tag[0]] = fee
-            self.settings.setValue(f"fee_{order.tag[0]}", str(fee))
+            self.fees[self.fee_key(order)] = fee
+            self.settings.setValue(f"fee_{self.fee_key(order)}", str(fee))
             self.note(f"{name} 편도 수수료를 키움 값으로 변경: ${old} → ${fee}")
             self.refresh()
         return True
@@ -988,7 +1172,7 @@ class Window(QWidget):
         for order in filled:
             kind = order.tag[0]
             counts[kind] += order.filled * (1 if order.side == BUY else -1)
-            fee += order.filled * self.fees[kind]
+            fee += order.filled * self.fees[self.fee_key(order)]
         self.trades.add(Trade(
             datetime.now().isoformat(timespec="seconds"), filled[0].account,
             f"{filled[0].ticker} {filled[0].month}", counts["M"], counts["X"],
@@ -1004,7 +1188,8 @@ class Window(QWidget):
                      BUY if t.main * 10 + t.micro > 0 else SELL,
                      f"{t.main:+d}" if t.main else "-",
                      f"{t.micro:+d}" if t.micro else "-",
-                     f"${t.price}", f"${t.fee:.2f}", "키움 체결값" if t.kiwoom_fee else "기본값")
+                     (price_text(t.ticker.split()[0], t.price) if t.ticker.split()[0] in BONDS
+                      else f"${t.price}"), f"${t.fee:.2f}", "키움 체결값" if t.kiwoom_fee else "기본값")
             for column, value in enumerate(cells):
                 self.trade_table.setItem(i, column, QTableWidgetItem(value))
 
@@ -1034,7 +1219,7 @@ class Window(QWidget):
     # ---------- 접속 ----------
     def connect_broker(self):
         try:
-            broker = KiwoomBroker() if self.mode.currentIndex() else SimBroker()
+            broker = KiwoomBroker() if self.mode.currentIndex() else SimBroker(self.margin_of)
         except (ImportError, RuntimeError) as error:
             QMessageBox.critical(self, "접속 실패", str(error))
             return
@@ -1054,6 +1239,7 @@ class Window(QWidget):
         broker.message.connect(self.note)
         broker.funds.connect(self.on_funds)
         broker.positions.connect(self.on_positions)
+        broker.margin.connect(self.on_contract_margin)
         broker.account_changed.connect(lambda: self.positions_timer.start(1500))
         self.history = History(None if self.practice else HISTORY_FILE)
         self.trades = Store(None if self.practice else TRADES_FILE)
@@ -1087,7 +1273,10 @@ class Window(QWidget):
         button.clicked.connect(lambda: self.select_ticker(ticker))
         self.ticker_group.addButton(button)
         self.ticker_buttons[ticker] = button
-        self.ticker_row.addWidget(button)
+        if ticker in BONDS:
+            self.bond_row.insertWidget(self.bond_row.count() - 1, button)
+        else:
+            self.ticker_row.addWidget(button)
 
     def on_new_ticker(self):
         typed = self.new_ticker.text().strip()
@@ -1097,7 +1286,7 @@ class Window(QWidget):
             self.note(f"'{typed}' 이름을 모르는 종목입니다. 영문 티커로 넣어 주세요 (예: NVDA).")
         if ticker:
             self.add_ticker(ticker)
-            self.settings.setValue("tickers", list(self.ticker_buttons))
+            self.settings.setValue("tickers", [t for t in self.ticker_buttons if t not in BONDS])
             self.select_ticker(ticker)
 
     def select_ticker(self, ticker):
@@ -1105,15 +1294,25 @@ class Window(QWidget):
         self.ticker = ticker
         self.ticker_buttons[ticker].setChecked(True)
         self.quotes.clear()
-        self.base.blockSignals(True)
-        self.base.setValue(self.base_of(ticker))
-        self.base.blockSignals(False)
+        self.price.set_ticker(ticker)
+        if ticker in BONDS:  # 국채선물에는 짝이 되는 마이크로가 없다
+            self.micro_per_main = 0
+        else:
+            self.micro_per_main = self.leverage_group.checkedId()
+        micro = bool(product(ticker).micro)
+        for n in range(MICRO_ONLY + 1):
+            self.leverage_group.button(n).setVisible(micro)
+        self.quote_titles[0].setText("본주" if micro else "선물")
+        for widget in (self.quote_titles[1], self.micro_quote, self.books[1], self.book_titles[1]):
+            widget.setVisible(micro)
+        for book in self.books:
+            book.price_text = lambda price, own=ticker: price_text(own, price)
         found = {}
         for prefix, box in (("S", self.main_code), ("X", self.micro_code)):
             found[prefix] = self.codes_for(prefix, ticker)
             box.clear()
             box.addItems(found[prefix])
-            if self.broker and not found[prefix]:
+            if self.broker and not found[prefix] and product_code(prefix, ticker):
                 box.setEditText(self.settings.value(f"{ticker}/{prefix}", ""))
                 self.note(f"키움에서 {stock_name(ticker)} "
                           f"{'본주' if prefix == 'S' else '마이크로'} 선물을 찾지 못했습니다.")
@@ -1122,14 +1321,19 @@ class Window(QWidget):
         for part, extra, main, micro in choices:
             self.month.addItem((month_text(part) or "기본") + extra, (main, micro))
         # 본주와 마이크로가 모두 있는 가장 가까운 월물을 기본으로 고른다.
-        best = next((i for i, c in enumerate(choices) if c[2] and c[3]), 0)
+        # 국채는 실물 인도가 가까운 월물을 건너뛴다.
+        soon = delivery_month(date.today())
+        best = next((i for i, c in enumerate(choices) if (
+            month_order(c[0]) or (0, 0)) >= (soon.year % 100, soon.month)
+            ), 0) if ticker in BONDS else next(
+            (i for i, c in enumerate(choices) if c[2] and c[3]), 0)
         if choices:
             self.month.setCurrentIndex(best)
             self.set_codes(*choices[best][2:])
         self.subscribe()
 
     def codes_for(self, prefix, ticker):
-        if not self.broker:
+        if not self.broker or not product_code(prefix, ticker):
             return []
         return (self.broker.codes_for(product_code(prefix, ticker))
                 or self.broker.codes_for(prefix + ticker))
@@ -1157,7 +1361,8 @@ class Window(QWidget):
             -1))
         for name, code, title, book in zip(
                 ("본주", "마이크로"), codes, self.book_titles, self.books):
-            title.setText(f"{name} {contract_name(self.ticker, month_part(code, self.ticker))}"
+            title.setText(contract_name(self.ticker, month_part(code, self.ticker))
+                          if code and self.ticker in BONDS else f"{name} {contract_name(self.ticker, month_part(code, self.ticker))}"
                           if code else f"{name} 없음")
             book.show_depth([], [])
         if self.broker and any(codes):
@@ -1176,6 +1381,9 @@ class Window(QWidget):
 
     def on_quote(self, code, bid, ask):
         self.quotes[code] = self.marks[code] = (bid, ask)
+        parts = split_code(code)
+        if code == self.codes()[0] or parts and parts[0] == "S":
+            self.prices[self.ticker if code == self.codes()[0] else parts[1]] = (bid + ask) / 2
         self.refresh()
 
     def on_last(self, code, price):
@@ -1214,15 +1422,20 @@ class Window(QWidget):
 
     def plan(self, side):
         bid, ask = self.quotes.get(self.lead_code(), (None, None))
+        price, kind = self.order_price(side), product(self.ticker)
         if self.micro_only:  # 틱 가치와 수수료가 마이크로 값인 한 다리 주문
             return Plan(
-                side, self.only_qty.value(), 0, self.order_price(side),
-                Decimal(self.base_of(self.ticker)), self.fees["X"], Decimal(0), bid, ask,
+                side, self.only_qty.value(), 0, price,
+                self.mixed_base(self.ticker, 0, 1, price * kind.micro),
+                self.fees["X"], Decimal(0), bid, ask,
                 main_tick_value=Decimal("0.1"))
         return Plan(
-            side, self.main_qty.value(), self.main_qty.value() * self.micro_per_main,
-            self.order_price(side), Decimal(self.base_of(self.ticker)), self.fees["M"],
-            self.fees["X"], bid, ask)
+            side, self.main_qty.value(), self.main_qty.value() * self.micro_per_main, price,
+            self.mixed_base(self.ticker, 1, self.micro_per_main,
+                            price * (kind.main + kind.micro * self.micro_per_main)),
+            self.fees["B" if self.ticker in BONDS else "M"], self.fees["X"], bid, ask,
+            tick_size=kind.tick, main_tick_value=kind.tick * kind.main,
+            micro_tick_value=kind.tick * kind.micro)
 
     def positions(self):
         """현재 계좌의 잔고를 종목과 월물별로 묶는다.
@@ -1233,14 +1446,14 @@ class Window(QWidget):
 
         def add(key, kind, code, signed, price):
             legs, codes = held.setdefault(
-                key, ({"M": Leg(100), "X": Leg(10)}, {}))
+                key, ({"M": Leg(product(key[0]).main), "X": Leg(product(key[0]).micro)}, {}))
             legs[kind], _ = legs[kind].fill(signed, price)
             codes[kind] = code
 
         names = {product_code("S", t): t for t in self.ticker_buttons}
         for code, signed, price in self.held or ():
             parts = split_code(code)
-            if parts:  # 주식선물이 아닌 상품은 레버리지를 묶어 계산할 수 없어 뺀다
+            if parts:  # 주식과 국채 선물이 아닌 상품은 레버리지를 묶어 계산할 수 없어 뺀다
                 prefix, ticker, month = parts
                 ticker = names.get(product_code("S", ticker), ticker)
                 add((ticker, month), "M" if prefix == "S" else "X", code, signed, price)
@@ -1255,7 +1468,8 @@ class Window(QWidget):
         positions = {
             (ticker, month): Position(
                 legs["M"], legs["X"],
-                Decimal(self.base_of(ticker)),
+                self.mixed_base(ticker, legs["M"].qty, legs["X"].qty,
+                                legs["M"].notional + legs["X"].notional, month),
                 *(mark_price(self.lasts.get(codes.get(k)),
                              self.marks.get(codes.get(k))) for k in "MX"))
             for (ticker, month), (legs, codes) in held.items()
@@ -1333,14 +1547,14 @@ class Window(QWidget):
         priced = market or self.price_picked()
         busy = self.has_open_orders()
         legs = " + ".join(
-            f"{'본주' if o.tag[0] == 'M' else '마이크로'} {o.qty} {o.side}" for o in orders)
+            f"{leg_kind(o.ticker, o.tag[0])} {o.qty} {o.side}" for o in orders)
         name = contract_name(*self.closing) if self.closing else ""
         self.close_btn.setText(
             "청산: 위에서 포지션을 누르세요" if not orders
             else "미체결 주문을 먼저 취소하거나 체결을 기다리세요" if busy
             else blocked if blocked
             else f"{name} 선택됨: 청산할 가격을 고르세요 (다시 누르면 취소)" if not priced
-            else f"{name} 전체 청산  {'시장가' if market else dec(self.price)}  ({legs})")
+            else f"{name} 전체 청산  {'시장가' if market else price_text(self.closing[0], dec(self.price))}  ({legs})")
         self.close_btn.setEnabled(bool(orders) and priced and not busy and not blocked)
 
     def price_picked(self):
@@ -1358,13 +1572,8 @@ class Window(QWidget):
     def refresh(self, *_):
         for code, widget in zip(self.codes(), (self.main_quote, self.micro_quote)):
             quote = self.quotes.get(code)
-            widget.setText(f"매수 {quote[0]}   매도 {quote[1]}" if quote else "시세 없음")
+            widget.setText("매수 {}   매도 {}".format(*(price_text(self.ticker, p) for p in quote)) if quote else "시세 없음")
         self.update_base()
-        self.base_label.setText(f"{stock_name(self.ticker)} 본주 레버리지(배)")
-        self.base_notice.setText(
-            "" if self.ticker in CME_MARGIN
-            or int(self.settings.value(f"{self.ticker}/leverage", 0))
-            else "자동 표시가 안 되는 종목입니다. 레버리지를 직접 입력하세요 (지금은 5배로 계산)")
         manual = self.price_mode.currentIndex() == MANUAL
         live = self.order_price(BUY)
         if not manual and live:  # 자동일 때는 현재 주문 가격을 보여준다
@@ -1374,31 +1583,36 @@ class Window(QWidget):
         self.release_btn.setVisible(manual)
         for book in self.books:
             book.mark(dec(self.price) if manual else None)
-        base = Decimal(self.base_of(self.ticker))
+        price = self.prices.get(self.ticker) or Decimal(0)
         for n in range(MAX_MICRO + 1):
+            base = self.mixed_base(self.ticker, 1, n, price * (100 + 10 * n))
             self.leverage_group.button(n).setText(
                 leverage_text(leverage_of(base, Decimal(n) / 10)) + f"\n마이크로 {n}")
         self.leverage_group.button(MICRO_ONLY).setText(
-            f"{leverage_text(base)}\n마이크로만")
+            f"{leverage_text(self.mixed_base(self.ticker, 0, 1, price * 10))}\n마이크로만")
+        bond = self.ticker in BONDS
         self.qty_label.setText(
-            "마이크로 계약 수" if self.micro_only else "본주 계약 수")
+            "계약 수" if bond else "마이크로 계약 수" if self.micro_only else "본주 계약 수")
         self.main_qty.setVisible(not self.micro_only)
         self.only_qty.setVisible(self.micro_only)
 
         p = self.plan(self.picked or BUY)
         self.big_leverage.setText(leverage_text(p.leverage))
-        legs = (f"마이크로 {p.main_qty}계약만" if self.micro_only
+        legs = (f"{p.main_qty}계약" if bond else f"마이크로 {p.main_qty}계약만" if self.micro_only
                 else f"본주 {p.main_qty} : 마이크로 {p.micro_qty} 반대")
         self.sub_leverage.setText(
-            f"{legs}\n"
-            f"전체 증거금 약 ${p.margin:,.0f} 기준")
+            f"{legs}\n위탁증거금 기준")
+        initial, maintenance = self.order_margin(p)
+        self.big_margin.setText(f"${initial:,.0f}")
+        self.sub_margin.setText(
+            f"{self.won(initial)}\n" + (f"유지 ${maintenance:,.0f}" if maintenance else "어림값"))
         self.show_carry_line()
         self.big_exposure.setText(f"${p.net_exposure:,.0f}")
-        parts = (f"마이크로 ${p.main_exposure:,.0f}" if self.micro_only else
+        parts = ("계약 금액" if bond else f"마이크로 ${p.main_exposure:,.0f}" if self.micro_only else
                  f"본주 ${p.main_exposure:,.0f} − 마이크로 ${p.micro_exposure:,.0f}")
         self.sub_exposure.setText(
             f"{parts}\n"
-            f"{p.net_shares:.0f}주 상당")
+            + (f"1틱 ${p.net_tick_value:,.2f}" if bond else f"{p.net_shares:.0f}주 상당"))
         if p.total_cost is None:
             self.big_cost.setText(f"${p.fees:.2f}+")
             self.sub_cost.setText("수수료만 계산됨\n시세를 받으면 스프레드 포함")
@@ -1421,11 +1635,12 @@ class Window(QWidget):
         self.problems.setText(" ".join(errors) if self.broker else "먼저 접속하세요.")
         for side, button in self.side_buttons.items():
             price = self.order_price(side)
-            legs = (f"마이크로 {p.main_qty}계약만" if self.micro_only else
+            legs = (f"{p.main_qty}계약" if bond else
+                    f"마이크로 {p.main_qty}계약만" if self.micro_only else
                     f"본주 {p.main_qty} {side} + 마이크로 {p.micro_qty} {opposite(side)}"
                     if p.micro_qty else f"본주 {p.main_qty}계약만")
             mark = "▶ " if self.picked == side else ""
-            button.setText(f"{mark}{side}  {('시장가 약 ' if market else '') + str(price) if price else '-'}\n{legs}")
+            button.setText(f"{mark}{side}  {('시장가 약 ' if market else '') + price_text(self.ticker, price) if price else '-'}\n{legs}")
             button.setEnabled(
                 bool(self.account.currentText()) and not busy
                 and not self.closing  # 청산하려다 포지션을 늘리지 않게
@@ -1445,11 +1660,19 @@ class Window(QWidget):
 
     def price_cautions(self, code, price):
         found, quote = [], self.quotes.get(code)
+        parts = split_code(code)
+        if parts and parts[1] in BONDS and not self.broker.bond_confirmed:
+            found.append("국채 첫 주문입니다. 가격이 영웅문에 보이는 가격과 같은지 확인하세요.")
         if not quote:
             found.append("실시간 시세 없이 주문합니다.")
         elif abs(price - quote[0]) > quote[0] * Decimal("0.03"):
-            found.append(f"주문 가격이 현재 호가({quote[0]})와 3% 넘게 차이 납니다.")
+            found.append(f"주문 가격이 현재 호가({self.code_price(code, quote[0])})와 3% 넘게 차이 납니다.")
         return found
+
+    @staticmethod
+    def code_price(code, price):
+        parts = split_code(code)
+        return price_text(parts[1] if parts else "", price)
 
     def send_orders(self, side):
         plan, micro = self.plan(side), self.codes()[1]
@@ -1502,7 +1725,8 @@ class Window(QWidget):
 
     def ask(self, orders, cautions):
         text = "\n".join(f"{leg_name(o.code)}  {o.side} {o.qty}계약  "
-                         + (f"시장가 (약 ${o.price})" if o.market else f"지정가 ${o.price}")
+                         + (f"시장가 (약 {self.code_price(o.code, o.price)})" if o.market
+                            else f"지정가 {self.code_price(o.code, o.price)}")
                          for o in orders)
         text = f"계좌 {orders[0].account}\n\n{text}"
         if cautions:
@@ -1523,8 +1747,9 @@ class Window(QWidget):
         self.table.setRowCount(len(self.active))
         for row, o in enumerate(self.active):
             cells = (contract_name(o.ticker, o.month),
-                     f"{'본주' if o.tag[0] == 'M' else '마이크로'} {o.side}", o.qty, "시장가" if o.market and not o.filled
-                     else o.average.quantize(TICK) if o.market else o.price, order_state(o))
+                     f"{leg_kind(o.ticker, o.tag[0])} {o.side}", o.qty, "시장가" if o.market and not o.filled
+                     else fill_text(o.ticker, o.average) if o.market
+                     else price_text(o.ticker, o.price), order_state(o))
             for column, value in enumerate(cells):
                 self.table.setItem(row, column, QTableWidgetItem(str(value)))
             old = self.table.cellWidget(row, 5)

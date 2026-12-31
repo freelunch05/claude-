@@ -25,6 +25,7 @@ class OrderBook(QTableWidget):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.prices = [None] * LEVELS * 2
+        self.price_text = str  # 가격 표시 방법
         self.marked = None  # 주문 가격으로 고른 값
         for row in range(LEVELS * 2):
             for column in range(3):
@@ -48,7 +49,7 @@ class OrderBook(QTableWidget):
             price, qty = level or (None, None)
             self.prices[row] = price
             side = 0 if row < LEVELS else 2
-            self.item(row, 1).setText("" if price is None else str(price))
+            self.item(row, 1).setText("" if price is None else self.price_text(price))
             self.item(row, side).setText("" if qty is None else f"{qty:,}")
         self.mark(self.marked)
 

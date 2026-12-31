@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 
-from contracts import MONTHS
+from contracts import BONDS, MONTHS, parse_price, product, split_code
 from core import BUY, Leg
 
 
@@ -49,11 +49,14 @@ class Broker(QObject):
     funds = pyqtSignal(str, str, dict)
     # 계좌, [(종목코드, 매수 + / 매도 - 수량, 평균가)]
     positions = pyqtSignal(str, list)
+    margin = pyqtSignal(str, object, object)  # 종목코드, 1계약 위탁증거금, 유지증거금($)
     account_changed = pyqtSignal()  # 다른 곳에서 낸 주문을 포함해 체결이나 잔고가 바뀜
 
     def __init__(self):
         super().__init__()
         self.orders = {}
+        self.bond_confirmed = False  # 키움이 접수한 국채 주문가격이 보낸 가격과 같았는지
+        self.bond_lasts = {}  # 국채 종목코드 -> 단위를 확인한 현재가
 
     def request_positions(self, account):
         """계좌의 실제 잔고를 요청한다. 연습 모드에는 다른 잔고가 없다."""
@@ -62,9 +65,13 @@ class Broker(QObject):
 class SimBroker(Broker):
     """실제 주문이 나가지 않는 연습 모드. 가격은 난수로 움직인다."""
 
-    def __init__(self):
+    def __init__(self, margin_of=None):
         super().__init__()
+        self.margin_of = margin_of or (lambda *_: None)  # (티커, 다리, 월물) -> 1계약 증거금
         self.mid = Decimal("180.00")
+        self.bond_confirmed = True  # 연습 모드에는 확인할 단위가 없다
+        self.bond_mids = {t: Decimal(p) for t, p in (
+            ("ZT", "101.5"), ("ZF", "103.5"), ("ZN", "104.75"), ("ZB", "105.25"), ("UB", "106.5"))}
         self.codes = []
         self.cash = Decimal(10000)
         self.held = {}  # 종목코드 -> Leg
@@ -92,18 +99,29 @@ class SimBroker(Broker):
     def book(self):
         return self.mid - Decimal("0.01"), self.mid + Decimal("0.01")
 
+    def book_of(self, code):
+        """(매수1호가, 매도1호가, 호가 단위)."""
+        ticker = split_code(code)[1] if split_code(code) else ""
+        if ticker not in BONDS:
+            return *self.book, Decimal("0.01")
+        tick = BONDS[ticker].tick
+        return self.bond_mids[ticker], self.bond_mids[ticker] + tick, tick
+
     def step(self):
         self.mid += Decimal(random.randint(-3, 3)) / 100
-        bid, ask = self.book
+        for ticker in self.bond_mids:
+            self.bond_mids[ticker] += random.randint(-1, 1) * BONDS[ticker].tick
         for code in self.codes:
+            bid, ask, tick = self.book_of(code)
             self.quote.emit(code, bid, ask)
             self.last.emit(code, random.choice((bid, ask)))
             self.depth.emit(code, *(
-                [(price + sign * Decimal(i) / 100, random.randint(1, 80))
+                [(price + sign * i * tick, random.randint(1, 80))
                  for i in range(5)] for price, sign in ((ask, 1), (bid, -1))))
         for order in list(self.orders.values()):
             if order.done:
                 continue
+            bid, ask, _ = self.book_of(order.code)
             if order.market:
                 order.price = ask if order.side == BUY else bid
             if order.price >= ask if order.side == BUY else order.price <= bid:
@@ -113,22 +131,32 @@ class SimBroker(Broker):
 
     def _settle(self, order):
         """연습 계좌의 실현손익과 수수료를 달러 예수금에 반영한다."""
-        shares, fee = (100, "1.99") if order.tag[0] == "M" else (10, "0.99")
+        kind = product(order.ticker)
+        shares, fee = (kind.main, "7.5" if order.ticker in BONDS else "1.99") \
+            if order.tag[0] == "M" else (kind.micro, "0.99")
         leg, realized = self.held.get(order.code, Leg(shares)).fill(
             order.qty if order.side == BUY else -order.qty, order.price)
         self.held[order.code] = leg
         self.cash += realized - Decimal(fee) * order.qty
 
     def request_funds(self, account):
-        gross = sum((leg.notional for leg in self.held.values()), Decimal(0))
+        initial = maintenance = Decimal(0)
+        for code, leg in self.held.items():
+            prefix, ticker, month = split_code(code)
+            one = self.margin_of(ticker, "M" if prefix == "S" else "X", month)
+            if not one:  # 증거금을 모르는 종목은 5배(국채 25배)로 연습한다
+                full = leg.average * leg.shares / (25 if ticker in BONDS else 5)
+                one = full, full * Decimal("0.9")
+            initial += one[0] * abs(leg.qty)
+            maintenance += one[1] * abs(leg.qty)
         zero = Decimal(0)
         self.funds.emit(account, "KRW", {
             "deposit": Decimal(10_000_000), "margin": zero, "maintenance": zero,
             "available": Decimal(10_000_000)})
-        self.funds.emit(account, "USD", {  # 5배, 유지증거금 90%로 가정한 연습값
-            "deposit": self.cash, "margin": gross / 5,
-            "maintenance": gross / 5 * Decimal("0.9"),
-            "available": max(self.cash - gross / 5, zero)})
+        self.funds.emit(account, "USD", {
+            "deposit": self.cash, "margin": initial,
+            "maintenance": maintenance,
+            "available": max(self.cash - initial, zero)})
 
     def send(self, order):
         order.order_no, order.status = str(len(self.orders) + 1), "접수"
@@ -169,12 +197,15 @@ class KiwoomBroker(Broker):
         "average": ("평균단가", "평균가", "평균가격", "약정단가", "약정가", "매입단가",
                     "체결평균가", "체결가격"),
     }
+    # 종목정보조회에 월물별 증거금이 들어 있으면 쓴다. 이름은 미확인 후보
+    MARGIN_FIELDS = (("위탁증거금", "개시증거금", "시작증거금"), ("유지증거금",))
     FID_LAST, FID_LAST_RAW = 140, 10  # 현재가, 현재가(진법)
     # 1~5호가는 번호가 이어진다: 가격 41~45 / 51~55, 잔량 61~65 / 71~75
     FID_ASK1, FID_BID1, FID_ASK_QTY1, FID_BID_QTY1 = 41, 51, 61, 71
     CHEJAN_CODE, CHEJAN_ORDER_NO, CHEJAN_QTY = 9001, 9203, 900
     CHEJAN_REMAIN, CHEJAN_FILL_QTY, CHEJAN_STATUS = 902, 911, 913
     CHEJAN_FILL_PRICE = 910
+    CHEJAN_PRICE = 901  # 주문가격
     # 키움 개발가이드 8.4의 체결 수수료, 실현손익. 단위와 누적 여부는 적혀 있지 않다.
     CHEJAN_FEE, CHEJAN_PROFIT = 935, 8018
 
@@ -224,29 +255,92 @@ class KiwoomBroker(Broker):
                 self.message.emit(f"{code} 시세 요청 실패 (코드 {result})")
 
     def _on_real(self, code, _real_type, _data):
-        def price(fid):
-            value = _decimal(str(self.ocx.dynamicCall(
-                "GetCommRealData(QString, int)", _real_type, fid)).strip())
+        code = str(code).strip()
+        parts = split_code(code)
+        bond = parts and parts[1] in BONDS
+
+        def text(fid):
+            return str(self.ocx.dynamicCall(
+                "GetCommRealData(QString, int)", _real_type, fid) or "").strip()
+
+        def number(fid):
+            value = _decimal(text(fid))
             return value and abs(value)  # 부호는 전일 대비 등락 표시라 떼어 낸다.
 
+        def price(fid):
+            if bond:
+                return self.bond_price(code, text(fid), self.bond_lasts.get(code))
+            return number(fid)
+
         def levels(price_fid, qty_fid):
-            found = [(price(price_fid + i), int(price(qty_fid + i) or 0))
+            found = [(price(price_fid + i), int(number(qty_fid + i) or 0))
                      for i in range(5)]
             return [level for level in found if level[0]]
 
         kind = str(_real_type).strip()
         if kind == "해외선물시세":
-            last = price(self.FID_LAST) or price(self.FID_LAST_RAW)
+            if bond:
+                last = self.bond_last(code, text(self.FID_LAST), text(self.FID_LAST_RAW))
+                self.bond_lasts[code] = last
+            else:
+                last = price(self.FID_LAST) or price(self.FID_LAST_RAW)
             if last:
-                self.last.emit(str(code).strip(), last)
+                self.last.emit(code, last)
         if kind != "해외선물호가":
             return
         bid, ask = price(self.FID_BID1), price(self.FID_ASK1)
         if bid and ask:
-            self.quote.emit(str(code).strip(), bid, ask)
-            self.depth.emit(str(code).strip(),
+            self.quote.emit(code, bid, ask)
+            self.depth.emit(code,
                             levels(self.FID_ASK1, self.FID_ASK_QTY1),
                             levels(self.FID_BID1, self.FID_BID_QTY1))
+
+    # ---------- 국채 가격 ----------
+    # 105.25가 소수 105.25인지 105와 25/32인지 글자만 봐서는 모른다. 그래서 두 해석을 모두 구해
+    # 기준 가격(가이드에 단위가 적힌 현재가)에 가까운 쪽을 쓰고, 정할 수 없으면 쓰지 않는다.
+    def bond_readings(self, code, raw):
+        """[소수로 읽은 값, 32분의 1 단위로 읽은 값]. 호가 단위에 맞지 않으면 None."""
+        tick = BONDS[split_code(code)[1]].tick
+        raw = raw.lstrip("+-")
+
+        def snap(value):
+            if not value or not 50 < value < 250:
+                return None
+            near = round(value / tick) * tick
+            return near if abs(near - value) <= tick / 4 else None
+
+        converted = _decimal(str(self.ocx.dynamicCall(
+            "GetConvertPrice(QString, QString, int)", code, raw, 0) or "")) if raw else None
+        return snap(_decimal(raw)), parse_price(raw) or snap(converted)
+
+    def bond_last(self, code, plain, raw):
+        """현재가(140, 소수)와 현재가(10, 진법)를 대조한다. 어긋나면 None."""
+        decimal, based = self.bond_readings(code, plain)[0], self.bond_readings(code, raw)[1]
+        if decimal and based and decimal != based:
+            self.message.emit(f"{code} 가격 단위가 서로 맞지 않아 시세를 쓰지 않습니다.")
+            return None
+        return decimal or based
+
+    def bond_price(self, code, raw, near):
+        found = {v for v in self.bond_readings(code, raw) if v}
+        if len(found) == 1:
+            return found.pop()
+        return min(found, key=lambda v: abs(v - near)) if found and near else None
+
+    def check_bond_price(self, order, told):
+        """키움이 접수한 주문가격이 보낸 가격과 다르면 바로 취소하고 국채 주문을 멈춘다."""
+        if order.market or not told.strip("+-0."):
+            return
+        if order.price == self.bond_readings(order.code, told)[0]:
+            self.bond_confirmed = True
+            return
+        self.bond_blocked = True
+        self.message.emit(f"{order.code}: 키움에 접수된 가격({told})이 보낸 가격과 달라 취소합니다. "
+                          "국채 주문을 멈췄으니 영웅문에서 확인하세요.")
+        if not order.done and not order.cancel_requested:
+            self.cancel(order)
+
+    bond_blocked = False
 
     def _send(self, order, kind, qty, price, original, hoga=LIMIT):
         args = [order.tag, "2001", order.account, kind, order.code, qty,
@@ -257,9 +351,15 @@ class KiwoomBroker(Broker):
 
     def send(self, order):
         self.orders[order.tag] = order
+        price = str(order.price)
+        if order.ticker in BONDS:
+            if self.bond_blocked:
+                order.status, order.done = "국채 가격 단위가 달라 보내지 않음", True
+                return -1
+            price = format(order.price.normalize(), "f")
         result = self._send(
             order, self.NEW[order.side], order.qty,
-            "0" if order.market else str(order.price), "",
+            "0" if order.market else price, "",
             self.MARKET if order.market else self.LIMIT)
         if result != 0:
             order.status, order.done = f"전송 실패 (코드 {result})", True
@@ -316,7 +416,7 @@ class KiwoomBroker(Broker):
             if not code:
                 break
             qty = _decimal(text(row, "qty"))
-            average = _decimal(text(row, "average"))
+            average = parse_price(text(row, "average")) or _decimal(text(row, "average"))
             side = text(row, "side")
             sign = (-1 if "매도" in side or side == "1" or (qty and qty < 0)
                     else 1 if "매수" in side or side == "2" else 0)
@@ -361,6 +461,13 @@ class KiwoomBroker(Broker):
         if str(rq_name).startswith("잔고|"):
             self._receive_positions(str(rq_name).split("|")[1], tr_code, record)
             return
+        if str(rq_name).startswith("시세_"):
+            found = [next((v for v in (_decimal(str(self.ocx.dynamicCall(
+                "GetCommData(QString, QString, int, QString)", tr_code, record, 0, name)
+                or "").strip()) for name in names) if v), None) for names in self.MARGIN_FIELDS]
+            if any(found):
+                self.margin.emit(str(rq_name)[3:], *found)
+            return
         order = self.orders.get(str(rq_name))
         if order is None or order.order_no:
             return
@@ -386,6 +493,9 @@ class KiwoomBroker(Broker):
             _int(text(self.CHEJAN_FILL_QTY)), text(self.CHEJAN_STATUS),
             text(self.CHEJAN_FEE), text(self.CHEJAN_FILL_PRICE),
             text(self.CHEJAN_PROFIT))
+        order = self._match(text(self.CHEJAN_CODE), text(self.CHEJAN_ORDER_NO), None)
+        if order and order.ticker in BONDS:
+            self.check_bond_price(order, text(self.CHEJAN_PRICE))
 
     def apply_chejan(self, code, number, qty, remain, fill_qty, status, fee="",
                      fill_price="", profit=""):
@@ -401,7 +511,8 @@ class KiwoomBroker(Broker):
                 order.whole_fee = _decimal(fee)
         if fill_qty and remain is not None and not order.cancel_requested:
             added = max(order.qty - remain - order.filled, 0)
-            price = abs(_decimal(fill_price) or Decimal(0))
+            price = abs((self.bond_price(code, fill_price, order.price)
+                         if order.ticker in BONDS else _decimal(fill_price)) or Decimal(0))
             if abs(price - order.price) > order.price / 10:
                 price = order.price  # 빈 값이거나 단위가 다른 값
             order.fill_value += price * added

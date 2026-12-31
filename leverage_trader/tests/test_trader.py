@@ -13,7 +13,7 @@ from PyQt5.QtWidgets import QApplication
 import app as app_module
 from broker import Broker, KiwoomBroker, Order
 from history import History, Snapshot
-from margins import whole_leverage
+import margins
 import rates
 from contracts import month_choices, product_code, split_code
 from core import BUY, SELL, Plan
@@ -114,13 +114,14 @@ CODES = {"SNVDA": "SNVDAH27;SNVDAM27", "XNVDA": "XNVDAH27;XNVDAM27",
 
 @pytest.fixture
 def window(tmp_path, monkeypatch):
-    def make(broker):
+    def make(broker, table=None):
         broker.codes_for = lambda product: CODES[product].split(";")
         settings = app_module.QSettings(
             str(tmp_path / "s.ini"), app_module.QSettings.IniFormat)
         monkeypatch.setattr(app_module, "HISTORY_FILE", tmp_path / "h.jsonl")
         monkeypatch.setattr(app_module, "TRADES_FILE", tmp_path / "t.jsonl")
         w = app_module.Window(settings)
+        w.margins = table or {}  # 표가 없으면 예전처럼 직접 넣은 배수(기본 5배)로 계산
         w.attach(broker)
         w.on_connected(["ACC"])
         w.on_quote("SNVDAH27", D("179.99"), D("180.01"))
@@ -473,7 +474,7 @@ def test_trade_history_is_kept_after_restart(window):
     broker.apply_chejan(micro.code, "2", 3, 0, 3, "체결", "1.50")
     row = [w.trade_table.item(0, c).text() for c in range(1, 8)]
     assert row == ["엔비디아-3월", "매수", "+1", "-3", "$180.01", "$3.00", "키움 체결값"]
-    assert w.fees == {"M": D("1.5"), "X": D("0.5")}
+    assert w.fees == {"M": D("1.5"), "X": D("0.5"), "B": D("7.5")}
     assert w.big_cost.text() == "$8.60"  # 수수료 6.00 + 스프레드 2.60
     assert window(kiwoom()).trade_table.rowCount() == 1
 
@@ -676,23 +677,130 @@ def test_rate_answer_is_parsed_and_checked():
         rates.parse_rate('{"rates": {"KRW": 1.3}}', "date")
 
 
-def test_whole_leverage_matches_article_and_legal_cap():
-    assert whole_leverage(D("157.60"), 4683) == 3  # ANT
-    assert whole_leverage(D("180"), 3575) == 5
-    assert whole_leverage(D("230"), 3000) == 6  # 최소 증거금 15%
-    assert whole_leverage(D("10"), 4683) == 1
+TABLE = {"SNVDA": (3926, 3569, "엔비디아"), "XNVDA": (393, 357, "엔비디아"),
+         "ZB": (4070, 3700, "미국 30년 채권"), "SPANW": (5000, 4545, "팔로알토")}
 
 
-def test_leverage_is_automatic(window):
-    w = window(kiwoom())
-    assert w.base.value() == 5 and not w.base_notice.text()
-    w.on_quote("SNVDAH27", D("120.00"), D("120.02"))
-    assert w.base.value() == 3 and w.leverage_group.button(0).text().startswith("3배")
-    w.base.setValue(4)  # 직접 고치면 시세가 바뀌어도 유지
-    w.on_quote("SNVDAH27", D("180.00"), D("180.02"))
-    assert w.base.value() == 4
-    w.base.setValue(0)  # 0이면 다시 자동
-    assert w.base.value() == 5
+def test_leverage_and_margin_use_initial_margin(window):
+    w = window(kiwoom(), TABLE)
+    w.refresh()
+    assert w.leverage_group.button(0).text().startswith("약 4.6배")  # 18,000 / 3,926
+    assert w.base.isHidden() and "위탁증거금 $3,926" in w.base_label.text()
+    assert w.big_margin.text() == "$5,105" and "유지 $4,640" in w.sub_margin.text()  # 3,926 + 3 x 393
+    w.on_quote("SNVDAH27", D("196.29"), D("196.31"))
+    assert w.leverage_group.button(0).text().startswith("5배")
+    w.broker.margin.emit("SNVDAH27", D("4000"), D("3636"))  # API의 월물별 값이 표보다 우선
+    assert w.margin_of("NVDA")[0] == 4000
+    w.broker.margin.emit("SNVDAH27", D("400000"), None)  # 단위가 다른 값은 버린다
+    assert w.margin_of("NVDA")[0] == 4000
+
+
+def test_margin_table_lists_everything(window):
+    w = window(kiwoom(), TABLE)
+    w.rate = D(1300)
+    w.on_margins(TABLE)
+    rows = {w.margin_table.item(r, 0).text(): [w.margin_table.item(r, c).text() for c in range(1, 7)]
+            for r in range(w.margin_table.rowCount())}
+    assert rows["미국채 30년"] == ["$4,070", "약 529만원", "$3,700", "-", "-", "-"]
+    assert rows["엔비디아"][3] == "$393" and "팔로알토" in rows
+    w.on_margins(None)  # 못 받으면 마지막 값을 계속 쓴다
+    assert w.margin_of("ZB")[0] == 4070
+
+
+def test_margin_pages_are_joined(monkeypatch):
+    import json
+    from io import BytesIO
+    def row(code, currency="USD", initial="110"):
+        return dict(drv_artc_code=code, drv_artc_nm=code + " 선물", crnc_code=currency,
+                    trst_profa=initial, mntn_profa="100")
+    pages = [([row("SNVDA")], "Y"), ([row("XNVDA"), row("BAD", initial="9000")], "N"),
+             ([row("ZB"), row("FGBL", "EUR")], "N")]
+    replies = iter(json.dumps({"rslt": {"g1": g, "cont_gubn": more, "next_data": "x"}}).encode()
+                   for g, more in pages)
+    monkeypatch.setattr(margins, "urlopen", lambda *a, **k: BytesIO(next(replies)))
+    assert margins.fetch_margins() == {c: (110, 100, c) for c in ("SNVDA", "XNVDA", "ZB")}
+
+
+def bond_window(window):
+    broker = kiwoom()
+    w = window(broker, TABLE)
+    broker.codes_for = lambda product: ["ZBH27", "ZBM27"] if product == "ZB" else []
+    w.select_ticker("ZB")
+    w.on_quote("ZBH27", D("105.25"), D("105.28125"))
+    broker.ocx.calls.clear()
+    return broker, w
+
+
+def test_bond_order_has_one_leg_and_bond_sizes(window, monkeypatch):
+    broker, w = bond_window(window)
+    asked = []
+    monkeypatch.setattr(w, "ask", lambda orders, cautions: asked.append(cautions) or True)
+    assert "105'09" in w.side_buttons[BUY].text() and w.big_leverage.text() == "약 25.9배"
+    assert w.big_margin.text() == "$4,070" and w.big_exposure.text() == "$105,281"
+    assert w.big_cost.text() == "$46.25"  # 7.5 x 2 + 1틱 31.25
+    assert all(b.isHidden() for b in w.leverage_group.buttons())
+    w.side_buttons[BUY].click()
+    (_, args), = broker.ocx.calls
+    assert args[3:7] == [2, "ZBH27", 1, "105.28125"] and "첫 주문" in asked[0][0]
+    broker.apply_chejan("ZBH27", "7", 1, 0, 1, "체결", "", "105.28125")
+    w.on_quote("ZBH27", D("106.25"), D("106.28125"))
+    w.on_last("ZBH27", D("106.28125"))
+    assert balance(w)[0] == ["미국채 30년-3월", "매수", "매수 1", "-", "약 25.9배", "약 $4,070",
+                             "+$1,000.00", "+24.57%"]
+    broker.codes_for = lambda product: []
+    w.select_ticker("NVDA")
+    assert w.micro_per_main == 3 and not w.leverage_group.button(0).isHidden()
+
+
+def test_bond_steps_and_market_spread_use_bond_ticks(window):
+    broker, w = bond_window(window)
+    w.pick(w.books[0], D("105.28125"), BUY)
+    w.step_price(1)
+    assert app_module.dec(w.price) == D("105.3125") and w.price.text() == "105'10"
+    assert w.price.valueFromText("105'09") == 105.28125
+    assert w.spread_ticks("ZBH27") == 1
+
+
+class BondOcx(FakeOcx):
+    """GetConvertPrice가 "105.09"를 105와 9/32로 바꾸는 키움."""
+
+    def dynamicCall(self, name, *args):
+        self.calls.append((name, *args))
+        if name.startswith("GetConvertPrice"):
+            whole, _, part = args[1].partition(".")
+            return str(int(whole) + D(part[:2] or 0) / 32) if part.isdigit() and len(part) == 2 else ""
+        if name.startswith("GetCommRealData"):
+            return self.real.get(args[1], "")
+        return 0
+
+
+@pytest.mark.parametrize("ask, expected", [
+    ("105.09", "105.28125"), ("105'09", "105.28125"), ("105.28125", "105.28125"),
+    ("105.25", "105.25")])  # 105.25는 105와 25/32로도 읽히지만 현재가에 가까운 쪽을 쓴다
+def test_bond_quotes_resolve_32nds(ask, expected):
+    broker = kiwoom()
+    broker.ocx = BondOcx()
+    seen = []
+    broker.quote.connect(lambda *a: seen.append(a[2]))
+    broker.ocx.real = {41: ask, 51: ask}
+    if ask == "105.25":
+        broker._on_real("ZBH27", "해외선물호가", "")
+        assert not seen  # 기준이 없으면 짐작하지 않는다
+    broker.ocx.real.update({140: "105.28125", 10: "105.09"})
+    broker._on_real("ZBH27", "해외선물시세", "")
+    broker._on_real("ZBH27", "해외선물호가", "")
+    assert seen == [D(expected)]
+
+
+def test_bond_orders_stop_when_kiwoom_reads_another_price():
+    broker = kiwoom()
+    broker.ocx = BondOcx()
+    first = Order("M1", "ACC", "ZBH27", BUY, 1, D("105.25"), "ZB", "H27", order_no="5")
+    broker.check_bond_price(first, "105.25")
+    assert broker.bond_confirmed and not broker.bond_blocked
+    broker.check_bond_price(first, "105.78125")
+    assert broker.bond_blocked and first.cancel_requested
+    assert broker.send(Order("M2", "ACC", "ZBH27", BUY, 1, D("105.25"), "ZB", "H27")) == -1
 
 
 def test_unknown_ticker_asks_for_leverage(window):
@@ -1112,6 +1220,14 @@ def test_spot_and_future_cannot_be_mixed_up(monkeypatch):
     assert carry.fetch_stock("NVDA", "H27") is None
 
 
+def test_short_note_rules():
+    from datetime import date
+    from carry import conversion_factor, coupon_dates
+    # 2년, 5년물은 1개월 단위: 2027년 3월물의 3.75% 2028년 12월 말 만기
+    assert conversion_factor(0.0375, date(2028, 12, 31), date(2027, 3, 1), True) == 0.9631
+    assert coupon_dates(date(2028, 2, 29), date(2027, 3, 5)) == (date(2027, 2, 28), date(2027, 8, 31))
+
+
 def test_bond_cost_recovers_a_known_financing_rate():
     from datetime import date
     from carry import accrued, bond_yield, cheapest, conversion_factor, delivery_month
@@ -1141,31 +1257,35 @@ def bond_price(coupon, rate, periods):
 
 def test_bond_prices_are_closing_ones_and_cross_checked():
     from datetime import date
-    from carry import bond_day, parse_prices
+    from carry import BONDS, bond_day, parse_prices
     row = "<tr>" + "<td>{}</td>" * 8 + "</tr>"
     page = (row.format("A", "MARKET BASED BOND", "5.375%", "11/15/2056", "", "98.6", "98.59", "98.5625")
             + row.format("B", "MARKET BASED BOND", "5%", "05/15/2045", "", "94", "93", "0.000000")
             + row.format("C", "MARKET BASED NOTE", "5%", "05/15/2030", "", "94", "93", "94"))
-    assert parse_prices(page) == [(0.05375, date(2056, 11, 15), 98.5625)]
+    prices = parse_prices(page)
+    assert prices[0] == (0.05375, date(2056, 11, 15), 98.5625, "A") and len(prices) == 2
     with pytest.raises(ValueError, match="다르다"):  # 다른 출처와 어긋나면 쓰지 않는다
-        bond_day(parse_prices(page), date(2026, 12, 30), 5.60, (4.46, 5.47), {}, date(2027, 3, 1))
+        bond_day(BONDS[3], prices, date(2026, 12, 30), [5.60, 5.47], 4.46, 105, date(2027, 3, 1), {})
 
 
 def test_carry_is_shown_with_leverage(window):
     from carry import Cost
     w = window(kiwoom())
     w.on_carry(("NVDA", "H27"), (Cost(134.61, 135.75, "12-31 20:04", 78, 4.0, "본주 4.0%"), (0, 0)))
-    day = {"check": [5.47, 5.47, 5.47], "bill": 4.46, "first": "2027-03-01",
-           "ZB": [-2.4, 70.47, 105.28, 90, 3.0, "2045-11-15", 3.1, 5.5, 0.6675],
-           "UB": [-1.5, 78.97, 106.38, 90, 4.0, "2052-11-15", 4.0, 5.5, 0.7405]}
+    common = {"days": 90, "check": [5.47, 5.47, 5.47]}
+    day = {"first": "2027-03-01",
+           "ZB": {**common, "rate": -2.4, "safe": -1.0, "price": 70.47, "future": 105.28125,
+                  "coupon": 3.0, "maturity": "2045-11-15", "factor": 0.6675},
+           "UB": {**common, "rate": -1.5, "safe": -1.0, "price": 78.97, "future": 106.375,
+                  "coupon": 4.0, "maturity": "2052-11-15", "factor": 0.7405}}
     w.on_carry("국채", {"2026-12-28": day, "2026-12-29": day, "2026-12-30": day})
     table = [[w.carry_table.item(r, c).text() for c in range(11)] for r in range(3)]
     assert table[0][8:10] == ["-5.0%", "-$136"]  # 135.75 x 100주 x 4% / 4
     colors = [w.carry_table.item(r, 9).foreground().color().name() for r in (0, 2)]
     assert colors == ["#ff6b74", "#6ea8ff"]  # 내는 이자, 받는 이자
-    assert table[2][8:10] == ["+5.2 ~ +7.7%", "+$269 ~ +$399"]
+    assert table[2][8:10] == ["+6.2 ~ +9.4%", "+$266 ~ +$399"]
     assert table[0][0] == "엔비디아-3월" and table[0][5:8] == ["-4.0%", "약 5배", "-20%"]
-    assert table[2][0] == "미국채 울트라-3월" and table[2][5:8] == ["+1.0 ~ +1.5%", "약 21배", "+21 ~ +31%"]
+    assert table[2][0] == "미국채 울트라-3월" and table[2][5:8] == ["+1.0 ~ +1.5%", "약 25배", "+25 ~ +38%"]
     assert table[1][1] == "$105.57 (3% 2045년 11월 만기, 실제 $70.47)"
     assert "증거금 대비 연 -10.8%, 3개월마다 -2.7% (-$" in w.carry_line.text()  # 4% x 2.69배
     assert window(kiwoom()).bond_days  # 다시 켜도 남는다
