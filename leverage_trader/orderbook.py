@@ -18,14 +18,12 @@ class OrderBook(QTableWidget):
         super().__init__(LEVELS * 2, 3)
         self.setHorizontalHeaderLabels(["매도잔량", "가격", "매수잔량"])
         self.verticalHeader().hide()
-        self.verticalHeader().setDefaultSectionSize(24)
         self.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.setEditTriggers(self.NoEditTriggers)
         self.setSelectionMode(self.NoSelection)
         self.setFocusPolicy(Qt.NoFocus)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setFixedHeight(24 * LEVELS * 2 + 36)
         self.prices = [None] * LEVELS * 2
         self.marked = None  # 주문 가격으로 고른 값
         for row in range(LEVELS * 2):
@@ -35,6 +33,12 @@ class OrderBook(QTableWidget):
                 item.setBackground(ASK if row < LEVELS else BID)
                 self.setItem(row, column, item)
         self.cellClicked.connect(self._clicked)
+
+    def set_row_height(self, height):
+        for row in range(self.rowCount()):
+            self.setRowHeight(row, height)
+        self.horizontalHeader().setFixedHeight(height + 4)
+        self.setFixedHeight(height * (LEVELS * 2 + 1) + height // 2 + 8)
 
     def show_depth(self, asks, bids):
         """asks, bids: 1호가부터 [(가격, 잔량)]. 화면에는 높은 가격이 위로 간다."""

@@ -1,4 +1,5 @@
 """미국 주식선물 빠른 주문: 종목 선택 -> 레버리지 선택 -> 매수/매도 한 번."""
+import re
 import sys
 import threading
 import time
@@ -9,8 +10,8 @@ from pathlib import Path
 from PyQt5.QtCore import QSettings, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
-    QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QApplication, QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
+    QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QMessageBox,
     QPushButton, QSizePolicy, QSpinBox, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
@@ -34,39 +35,47 @@ TAKE, JOIN, MANUAL = range(3)  # 가격 방식
 GAIN, LOSS = QColor("#ff6b74"), QColor("#6ea8ff")  # 이익 빨강, 손실 파랑
 
 STYLE = """
-QWidget { background: #14171c; color: #e6e8eb; font-size: 13px; }
-QGroupBox { border: 1px solid #2c323b; border-radius: 6px; margin-top: 10px;
-            padding-top: 8px; }
-QGroupBox::title { subcontrol-origin: margin; left: 10px; color: #98a1ad; }
+QWidget { background: #14171c; color: #f2f4f7; font-size: 15px;
+          font-family: "Malgun Gothic", "맑은 고딕", "WenQuanYi Zen Hei"; }
+QGroupBox { border: 1px solid #3a424e; border-radius: 6px; margin-top: 12px;
+            padding-top: 12px; }
+QGroupBox::title { subcontrol-origin: margin; left: 10px; color: #b9c1cc; }
 QPushButton { background: #252b34; border: 1px solid #39414d; border-radius: 5px;
               padding: 7px 10px; }
 QPushButton:hover { background: #303845; }
-QPushButton:checked { background: #e6e8eb; color: #14171c; font-weight: bold; }
-QPushButton:disabled { background: #1b1f26; color: #5d6673; }
-QPushButton#buy, QPushButton#sell { font-size: 19px; font-weight: bold;
+QPushButton:checked { background: #f2f4f7; color: #14171c; font-weight: bold; }
+QPushButton:disabled { background: #1b1f26; color: #8d97a5; }
+QPushButton#buy, QPushButton#sell { font-size: 21px; font-weight: bold;
                                     color: white; border: none; }
 QPushButton#buy { background: #c9323e; }
 QPushButton#sell { background: #2467d1; }
 QPushButton#buy:disabled, QPushButton#sell:disabled { background: #252b34;
-                                                      color: #5d6673; }
+                                                      color: #8d97a5; }
+QPushButton#connect { background: #ffb020; color: #14171c; font-weight: bold; }
+QPushButton#connect:disabled { background: #1b1f26; color: #8d97a5; }
 QPushButton#cancel { background: #5a2a2f; padding: 2px; margin: 2px 6px; }
 QPushButton#cancel:hover { background: #7a353c; }
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTableWidget {
     background: #1b1f26; border: 1px solid #39414d; border-radius: 4px;
     padding: 4px; }
-QHeaderView::section { background: #1b1f26; color: #98a1ad; border: none;
-                       padding: 4px; }
-QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #98a1ad;
+QHeaderView::section { background: #1b1f26; color: #b9c1cc; border: none;
+                       padding: 4px 8px; }
+QTableWidget::item { padding: 0 8px; }
+QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #b9c1cc;
                        border-radius: 3px; }
 QCheckBox::indicator:checked { background: #ffb020; }
-QLabel#big { font-size: 30px; font-weight: bold; }
-QLabel#money { font-size: 17px; font-weight: bold; }
+QLabel#big { font-size: 34px; font-weight: bold; }
+QLabel#money { font-size: 21px; font-weight: bold; }
 QTabBar::tab { background: #1b1f26; padding: 7px 22px; }
 QTabBar::tab:selected { background: #39414d; font-weight: bold; }
 QTabWidget::pane { border: none; }
-QLabel#caption { color: #98a1ad; }
+QLabel#caption { color: #b9c1cc; }
 QLabel#warning { color: #ffb020; font-weight: bold; }
 """
+
+
+def scaled_style(scale):
+    return re.sub(r"(\d+)px", lambda m: f"{max(round(int(m[1]) * scale), 1)}px", STYLE)
 
 
 def money_box(value, decimals=2, maximum=1_000_000, step=0.01):
@@ -106,14 +115,13 @@ def order_state(order):
     return f"일부 체결 {order.filled}/{order.qty}" if order.filled else "미체결"
 
 
-def make_table(headers, height=None):
+def make_table(headers):
     table = QTableWidget(0, len(headers))
     table.setHorizontalHeaderLabels(headers)
     table.verticalHeader().hide()
     table.setEditTriggers(QTableWidget.NoEditTriggers)
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
     table.horizontalHeader().setStretchLastSection(True)
-    if height:
-        table.setFixedHeight(height)
     return table
 
 
@@ -161,10 +169,10 @@ class Window(QWidget):
 
     # ---------- 화면 ----------
     def _build(self):
-        self.setStyleSheet(STYLE)
         self.mode = QComboBox()
         self.mode.addItems(["연습 (주문 안 나감)", "키움 OpenAPI-W"])
         self.connect_btn = QPushButton("접속")
+        self.connect_btn.setObjectName("connect")
         self.connect_btn.clicked.connect(self.connect_broker)
         self.account = QComboBox()
         self.account.setMinimumWidth(140)
@@ -181,7 +189,6 @@ class Window(QWidget):
         self.ticker_row = QHBoxLayout()
         self.new_ticker = QLineEdit()
         self.new_ticker.setPlaceholderText("티커 추가 후 Enter")
-        self.new_ticker.setMaximumWidth(150)
         self.new_ticker.returnPressed.connect(self.on_new_ticker)
         ticker_line = QHBoxLayout()
         ticker_line.addLayout(self.ticker_row)
@@ -248,7 +255,6 @@ class Window(QWidget):
             size_row.addWidget(w)
         for text, ticks in (("▲", 1), ("▼", -1)):
             button = QPushButton(text)
-            button.setFixedWidth(40)
             button.setAutoRepeat(True)  # 누르고 있으면 계속 움직인다
             button.setFocusPolicy(Qt.NoFocus)
             button.clicked.connect(lambda _, n=ticks: self.step_price(n))
@@ -290,7 +296,6 @@ class Window(QWidget):
         for side, name in ((BUY, "buy"), (SELL, "sell")):
             button = QPushButton()
             button.setObjectName(name)
-            button.setMinimumHeight(76)
             button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             button.setFocusPolicy(Qt.NoFocus)  # 스페이스/엔터로 잘못 눌리지 않게
             button.setAutoRepeat(False)
@@ -301,18 +306,21 @@ class Window(QWidget):
         self.warning = label("warning")
         self.balance = make_table(
             ["종목", "방향", "본주", "마이크로", "레버리지", "증거금",
-             "손익", "손익률"], 95)
-        for column, width in enumerate((100, 70, 90, 90, 90, 130, 120)):
-            self.balance.setColumnWidth(column, width)
+             "손익", "손익률"])
         balance_box = QGroupBox("잔고 (이 프로그램에서 체결된 주문만)")
         QVBoxLayout(balance_box).addWidget(self.balance)
-        self.table = make_table(["종목", "방향", "수량", "가격", "상태", ""], 104)
-        self.table.setColumnWidth(4, 260)
+        self.table = make_table(["종목", "방향", "수량", "가격", "상태", ""])
+        for table in (self.balance, self.table):
+            table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        orders_box = QGroupBox("주문 상태")
+        QVBoxLayout(orders_box).addWidget(self.table)
 
         self.status = label("caption")  # 마지막 안내 한 줄
         self.status.setWordWrap(True)
 
         outer = QVBoxLayout(self)
+        outer.setSizeConstraint(QLayout.SetNoConstraint)  # 큰 글자일 때도 창을 줄일 수 있게
+        self.setMinimumSize(1160, 660)
         outer.addLayout(top)
         outer.addLayout(self._build_funds())
         tabs = QTabWidget()
@@ -324,16 +332,26 @@ class Window(QWidget):
         outer.addWidget(self.status)
         page_columns = QHBoxLayout(order_page)
         page_columns.setContentsMargins(0, 6, 0, 0)
-        layout = QVBoxLayout()
-        page_columns.addLayout(layout, 1)
+        # 넓은 창에서는 주문 | 잔고 | 호가창, 좁은 창에서는 주문 아래에 잔고를 둔다.
+        self.body = QBoxLayout(QBoxLayout.TopToBottom)
+        page_columns.addLayout(self.body, 1)
         page_columns.addWidget(self._build_books())
+        controls, tables = QVBoxLayout(), QVBoxLayout()
         for w in (ticker_box, leverage_box, figure_box):
-            layout.addWidget(w)
-        layout.addLayout(order_row)
-        layout.addWidget(self.warning)
-        layout.addWidget(balance_box)
-        layout.addWidget(self.table)
-        self.resize(1110 if self.book_toggle.isChecked() else 860, 900)
+            controls.addWidget(w)
+        controls.addLayout(order_row)
+        controls.addWidget(self.warning)
+        controls.addStretch()
+        tables.addWidget(balance_box, 1)
+        tables.addWidget(orders_box, 1)
+        self.body.addLayout(controls)
+        self.body.addLayout(tables, 1)
+        self.scale = None
+        self.resize_timer = QTimer(self)  # 끌어서 조절하는 동안 매번 다시 그리지 않게
+        self.resize_timer.setSingleShot(True)
+        self.resize_timer.timeout.connect(self.fit_window)
+        self.resize(1200, 1060)
+        self.fit_window()
 
         self.price_mode.currentIndexChanged.connect(self.on_price_mode)
         self.price.valueChanged.connect(self.on_price_edited)
@@ -344,6 +362,34 @@ class Window(QWidget):
             box.valueChanged.connect(self.refresh)
         self.base.setKeyboardTracking(False)
         self.base.valueChanged.connect(self.save_base)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.resize_timer.start(80)
+
+    def fit_window(self):
+        """창 크기에 맞춰 글자와 칸을 함께 키우고, 넓으면 좌우로 배치한다."""
+        width, height = self.width(), self.height()
+        wide = width > height * 1.3
+        self.body.setDirection(
+            QBoxLayout.LeftToRight if wide else QBoxLayout.TopToBottom)
+        base = (1800, 940) if wide else (1200, 1220)
+        scale = round(min(max(min(width / base[0], height / base[1]), 0.65), 2.5), 2)
+        if scale == self.scale:
+            return
+        self.scale = scale
+        self.setStyleSheet(scaled_style(scale))
+        self.books_panel.setFixedWidth(round(280 * scale))
+        for book in self.books:
+            book.set_row_height(round(27 * scale))
+        for table in (self.balance, self.table, self.trade_table, self.history_table):
+            table.verticalHeader().setDefaultSectionSize(round(34 * scale))
+        for button in self.side_buttons.values():
+            button.setFixedHeight(round(84 * scale))
+        for box, size in ((self.account, 150), (self.month, 175),
+                          (self.main_code, 125), (self.micro_code, 125),
+                          (self.new_ticker, 175)):
+            box.setMinimumWidth(round(size * scale))
 
     def _build_funds(self):
         grid = QGridLayout()
@@ -365,7 +411,6 @@ class Window(QWidget):
 
     def _build_books(self):
         self.books_panel = QWidget()
-        self.books_panel.setFixedWidth(250)
         layout = QVBoxLayout(self.books_panel)
         layout.setContentsMargins(6, 0, 0, 0)
         self.books, self.book_titles = [], []
@@ -422,8 +467,6 @@ class Window(QWidget):
         self.trade_table = make_table(
             ["일시", "종목", "방향", "본주", "마이크로", "주문가격",
              "편도 수수료", "수수료 기준"])
-        for column, width in enumerate((160, 90, 60, 70, 80, 90, 130)):
-            self.trade_table.setColumnWidth(column, width)
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 6, 0, 0)
@@ -443,8 +486,6 @@ class Window(QWidget):
         head.addWidget(self.rate_label)
         self.history_table = make_table(
             ["일시", "내용", "총 자산", "증감액", "증감률", "누적"])
-        for column, width in enumerate((160, 280, 130, 110, 80)):
-            self.history_table.setColumnWidth(column, width)
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 6, 0, 0)
@@ -1063,8 +1104,12 @@ class Window(QWidget):
 
 
 if __name__ == "__main__":
+    # 4K처럼 배율을 키운 화면에서도 글자가 윈도우 배율만큼 커지게 한다.
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
     window = Window()
-    window.show()
+    window.showMaximized()
     window.load_rate()
     sys.exit(app.exec_())

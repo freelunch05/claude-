@@ -3,8 +3,8 @@ from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QPainter, QPen
 from PyQt5.QtWidgets import QWidget
 
-SURFACE, GRID = QColor("#14171c"), QColor("#2c323b")
-INK, MUTED, LINE = QColor("#e6e8eb"), QColor("#98a1ad"), QColor("#3987e5")
+SURFACE, GRID = QColor("#14171c"), QColor("#3a424e")
+INK, MUTED, LINE = QColor("#f2f4f7"), QColor("#b9c1cc"), QColor("#3987e5")
 
 
 class AssetChart(QWidget):
@@ -19,7 +19,14 @@ class AssetChart(QWidget):
         self.update()
 
     def _plot(self):
-        return QRectF(110, 14, max(self.width() - 240, 10), self.height() - 44)
+        side, line = self._text_size()
+        return QRectF(side + 10, 14, max(self.width() - side * 2 - 30, 10),
+                      self.height() - line - 24)
+
+    def _text_size(self):
+        """글자 크기에 맞춘 금액 칸의 너비와 줄 높이."""
+        metrics = self.fontMetrics()
+        return metrics.horizontalAdvance("₩000,000,000"), metrics.height() + 4
 
     def points(self):
         plot, values = self._plot(), [float(r.total) for r in self.rows]
@@ -52,18 +59,18 @@ class AssetChart(QWidget):
             p.drawText(self.rect(), Qt.AlignCenter,
                        "아직 기록이 없습니다. 거래할 때마다 그래프가 이어집니다.")
             return
-        plot = self._plot()
+        plot, (side, line) = self._plot(), self._text_size()
         low, high, points = self.points()
         for i in range(4):
             y = plot.bottom() - plot.height() * i / 3
             p.setPen(QPen(GRID, 1))
             p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
             p.setPen(MUTED)
-            p.drawText(QRectF(0, y - 10, 100, 20), Qt.AlignRight | Qt.AlignVCenter,
+            p.drawText(QRectF(0, y - line / 2, side, line), Qt.AlignRight | Qt.AlignVCenter,
                        f"₩{low + (high - low) * i / 3:,.0f}")
         ends = {0: Qt.AlignLeft, len(points) - 1: Qt.AlignRight}
         for i, align in ends.items():
-            box = QRectF(plot.left(), plot.bottom() + 6, plot.width(), 20)
+            box = QRectF(plot.left(), plot.bottom() + 6, plot.width(), line)
             p.drawText(box, align if len(points) > 1 else Qt.AlignHCenter,
                        self.rows[i].when[:16])
 
@@ -72,7 +79,7 @@ class AssetChart(QWidget):
             p.drawLine(a, b)
         self._dot(p, points[-1])
         p.setPen(INK)
-        p.drawText(QRectF(points[-1].x() + 10, points[-1].y() - 10, 120, 20),
+        p.drawText(QRectF(points[-1].x() + 10, points[-1].y() - line / 2, side + 10, line),
                    Qt.AlignLeft | Qt.AlignVCenter, f"₩{self.rows[-1].total:,.0f}")
         if self.hover is not None:
             self._tooltip(p, plot, points[self.hover], self.rows[self.hover])

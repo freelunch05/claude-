@@ -660,3 +660,17 @@ def test_first_asset_is_recorded_when_rate_arrives_late(window):
     assert not w.history.items and "환율" in w.fund_notice.text()
     w.set_rate("1333.88", "2026-12-30", "출처")
     assert len(w.history.items) == 1 and not w.fund_notice.text()
+
+
+def test_text_grows_with_window(window):
+    w = window(kiwoom())
+
+    def fit(width, height):
+        w.resize(width, height)
+        w.fit_window()
+        return w.scale, w.body.direction()
+
+    small, stacked = fit(1200, 1060)
+    large, side_by_side = fit(3840, 2060)
+    assert large > 2 * small and stacked != side_by_side
+    assert fit(1200, 1060) == (small, stacked)  # 다시 줄여도 돌아온다
