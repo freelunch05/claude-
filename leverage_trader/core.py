@@ -1,5 +1,5 @@
 """레버리지 조절 및 거래비용 계산 (GUI/증권사와 무관한 순수 계산)."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 BUY, SELL = "매수", "매도"
@@ -169,6 +169,7 @@ class Position:
     base_leverage: Decimal
     main_mark: Decimal | None
     micro_mark: Decimal | None
+    real_margin: Decimal | None = None  # 키움 조회값. 없으면 계산값을 쓴다
 
     @property
     def shares(self):
@@ -179,9 +180,13 @@ class Position:
         return BUY if self.shares > 0 else SELL if self.shares < 0 else "중립"
 
     @property
-    def margin(self):
-        """진입가 기준 두 다리의 증거금 합계 추정치 (상계 없음)."""
+    def estimated_margin(self):
+        """입력한 레버리지로 진입가에서 역산한 증거금 (상계 없음)."""
         return (self.main.notional + self.micro.notional) / self.base_leverage
+
+    @property
+    def margin(self):
+        return self.estimated_margin if self.real_margin is None else self.real_margin
 
     @property
     def profit(self):
@@ -195,7 +200,20 @@ class Position:
 
     @property
     def leverage(self):
-        """순 익스포저 / 전체 증거금(본주 + 마이크로)."""
-        gross = (abs(self.main.qty) * self.main.shares
-                 + abs(self.micro.qty) * self.micro.shares)
-        return self.base_leverage * abs(self.shares) / gross
+        """순 익스포저(진입가 기준) / 증거금."""
+        net = sum(leg.qty * leg.shares * leg.average for leg in (self.main, self.micro))
+        return abs(net) / self.margin
+
+
+def with_real_margin(positions, total):
+    """키움이 알려준 계좌 전체 증거금을 보유 종목에 나눈다.
+
+    한 종목만 있으면 전액이 그 종목의 실제 증거금이고, 여러 종목이면 계산값 비율로
+    나눈다. 계산값과 너무 다르면 아직 갱신 전이거나 이 프로그램 밖의 포지션이 섞인
+    것이므로 쓰지 않는다.
+    """
+    estimated = sum(p.estimated_margin for p in positions.values())
+    if not total or not estimated or not Decimal("0.5") <= total / estimated <= Decimal("1.5"):
+        return positions
+    return {key: replace(p, real_margin=total * p.estimated_margin / estimated)
+            for key, p in positions.items()}

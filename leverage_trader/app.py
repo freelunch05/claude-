@@ -14,7 +14,7 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from broker import KiwoomBroker, Order, SimBroker
-from core import BUY, SELL, Leg, Plan, Position, leverage_of, mark_price, opposite
+from core import BUY, SELL, Leg, Plan, Position, leverage_of, mark_price, opposite, with_real_margin
 from chart import AssetChart
 from contracts import month_choices, month_part
 from history import History, Snapshot, Store, Trade
@@ -279,7 +279,7 @@ class Window(QWidget):
 
         self.warning = label("warning")
         self.balance = make_table(
-            ["종목", "방향", "본주", "마이크로", "레버리지", "증거금(예상)",
+            ["종목", "방향", "본주", "마이크로", "레버리지", "증거금",
              "손익", "손익률"], 95)
         for column, width in enumerate((100, 70, 90, 90, 90, 130, 120)):
             self.balance.setColumnWidth(column, width)
@@ -509,6 +509,7 @@ class Window(QWidget):
         self.funds[currency] = values
         self.funds_new.add(currency)
         self.show_funds()
+        self.show_positions()
         if self.funds_new == {"KRW", "USD"}:
             self.funds_new.clear()
             self.record_assets()
@@ -834,7 +835,7 @@ class Window(QWidget):
             kind = order.tag[0]
             legs[kind], _ = legs[kind].fill(signed, order.average)
             codes[kind] = order.code
-        return {
+        positions = {
             (ticker, month): Position(
                 legs["M"], legs["X"],
                 Decimal(str(self.settings.value(f"{ticker}/base", 5))),
@@ -842,6 +843,8 @@ class Window(QWidget):
                              self.marks.get(codes.get(k))) for k in "MX"))
             for (ticker, month), (legs, codes) in held.items()
             if legs["M"].qty or legs["X"].qty}
+        trusted = self.practice or self.verified.isChecked()
+        return with_real_margin(positions, self.assets()[2] if trusted else None)
 
     def show_positions(self):
         def held(qty):
@@ -852,7 +855,8 @@ class Window(QWidget):
         for row, ((ticker, month), p) in enumerate(positions.items()):
             profit, percent = p.profit, p.profit_percent
             cells = (f"{ticker} {month}", p.side, held(p.main.qty), held(p.micro.qty),
-                     f"{p.leverage:.2f}배", f"${p.margin:,.2f}",
+                     f"{p.leverage:.2f}배",
+                     f"${p.margin:,.2f}" if p.real_margin else f"약 ${p.margin:,.0f}",
                      "시세 대기" if profit is None else signed_dollars(profit),
                      "-" if percent is None else f"{percent:+.2f}%")
             for column, value in enumerate(cells):

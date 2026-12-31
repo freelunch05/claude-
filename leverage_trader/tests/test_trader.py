@@ -176,7 +176,7 @@ def test_micro_only_sends_one_micro_order(window):
     assert call[1][3:7] == [2, "XNVDAH27", 4, "180.02"]
     fill(w)
     assert balance(w)[0][:4] == ["NVDA H27", "매수", "-", "매수 4"]
-    assert balance(w)[0][4:] == ["5.00배", "$1,440.16", "$0.00", "+0.00%"]
+    assert balance(w)[0][4:] == ["5.00배", "약 $1,440", "$0.00", "+0.00%"]
 
 
 def test_manual_price_keeps_two_decimals(window):
@@ -219,7 +219,7 @@ def test_balance_groups_both_legs(window):
     fill(w)
     # 증거금 180.01 x 130 / 5. 사자마자는 스프레드를 손실로 잡지 않는다
     assert balance(w) == [["NVDA H27", "매수", "매수 1", "매도 3", "2.69배",
-                           "$4,680.26", "$0.00", "+0.00%"]]
+                           "약 $4,680", "$0.00", "+0.00%"]]
     w.on_quote("XNVDAH27", D("179.99"), D("180.01"))
     assert balance(w)[0][6:] == ["$0.00", "+0.00%"]
     w.on_last("SNVDAH27", D("180.00"))  # 본주 현재가만 1틱 하락
@@ -588,3 +588,23 @@ def test_kiwoom_last_price_signal():
     broker.ocx.dynamicCall = lambda name, *args: {10: "-181.25"}.get(args[-1], "")
     broker._on_real("SNVDAH27", "해외선물시세", "")
     assert seen == [("SNVDAH27", D("181.25"))]
+
+
+def test_balance_uses_real_margin_from_kiwoom(window):
+    broker = kiwoom()
+    w = window(broker)
+    w.rate.setValue(1400)
+    w.side_buttons[BUY].click()
+    fill(w)
+    w.on_last("SNVDAH27", D("180.46"))
+    w.on_quote("SNVDAH27", D("180.45"), D("180.47"))
+
+    def answer(margin):
+        broker.funds.emit("ACC", "USD", {"deposit": D(10000), "margin": D(margin)})
+        return balance(w)[0][4:]
+
+    assert answer(4500)[1] == "약 $4,680"  # 영웅문과 대조하기 전
+    w.verified.setChecked(True)
+    assert answer(4500) == ["2.80배", "$4,500.00", "+$45.00", "+1.00%"]
+    assert answer(0)[1] == "약 $4,680"  # 아직 갱신 전
+    assert answer(12000)[1] == "약 $4,680"  # 다른 포지션이 섞인 금액
