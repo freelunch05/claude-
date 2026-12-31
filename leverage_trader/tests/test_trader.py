@@ -13,6 +13,7 @@ from PyQt5.QtWidgets import QApplication
 import app as app_module
 from broker import Broker, KiwoomBroker, Order
 from history import History, Snapshot
+from margins import whole_leverage
 from core import BUY, SELL, Plan
 
 qt = QApplication.instance() or QApplication([])
@@ -148,6 +149,8 @@ def test_five_buttons_follow_each_tickers_leverage(window):
     def labels():
         return [b.text().split("배")[0] for b in w.leverage_group.buttons()[:5]]
 
+    w.cme_margin.setValue(0)  # CME 증거금이 없는 종목은 직접 입력
+    w.settings.remove("NVDA/base")
     w.main_fee.setValue(2.5)
     assert w.base_notice.text()  # 수수료만 바꿔서는 입력된 것으로 보지 않는다
     w.base.setValue(3)
@@ -608,3 +611,25 @@ def test_balance_uses_real_margin_from_kiwoom(window):
     assert answer(4500) == ["2.80배", "$4,500.00", "+$45.00", "+1.00%"]
     assert answer(0)[1] == "약 $4,680"  # 아직 갱신 전
     assert answer(12000)[1] == "약 $4,680"  # 다른 포지션이 섞인 금액
+
+
+def test_whole_leverage_matches_article_and_legal_cap():
+    assert whole_leverage(D("157.60"), 4683) == 3  # ANT
+    assert whole_leverage(D("180"), 3575) == 5
+    assert whole_leverage(D("230"), 3000) == 6  # 최소 증거금 15%
+    assert whole_leverage(D("10"), 4683) == 1
+
+
+def test_leverage_follows_cme_margin_and_live_price(window):
+    w = window(kiwoom())
+    assert (w.cme_margin.value(), w.base.value(), w.base.isEnabled()) == (3575, 5, False)
+    w.cme_margin.setValue(6000)
+    assert w.base.value() == 3 and w.leverage_group.button(0).text().startswith("3배")
+    w.on_quote("SNVDAH27", D("250.00"), D("250.02"))
+    assert w.base.value() == 4
+    w.ticker_buttons["TSLA"].click()
+    assert w.cme_margin.value() == 7319
+    w.ticker_buttons["NVDA"].click()
+    assert w.cme_margin.value() == 6000  # 고친 값이 남는다
+    w.cme_margin.setValue(0)
+    assert w.base.isEnabled()

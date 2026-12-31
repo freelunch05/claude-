@@ -18,6 +18,7 @@ from core import BUY, SELL, Leg, Plan, Position, leverage_of, mark_price, opposi
 from chart import AssetChart
 from contracts import month_choices, month_part
 from history import History, Snapshot, Store, Trade
+from margins import CME_MARGIN, whole_leverage
 from orderbook import OrderBook
 
 SETTINGS_FILE = Path(__file__).with_name("settings.ini")
@@ -220,10 +221,16 @@ class Window(QWidget):
         self.price = money_box(0)
         self.base = QSpinBox()  # 증권사 표시처럼 정수
         self.base.setRange(1, 50)
+        self.cme_margin = QSpinBox()  # 본주 1계약. 0이면 레버리지를 직접 입력
+        self.cme_margin.setRange(0, 999_999)
+        self.cme_margin.setPrefix("$")
+        self.cme_margin.setSpecialValueText("없음")
+        self.cme_margin.setKeyboardTracking(False)
         self.base_notice = label("warning")
         base_row = QHBoxLayout()
         self.base_label = QLabel()
-        for w in (self.base_label, self.base, self.base_notice):
+        for w in (self.base_label, self.base, QLabel("CME 증거금"), self.cme_margin,
+                  self.base_notice):
             base_row.addWidget(w)
         base_row.addStretch()
         size_row = QHBoxLayout()
@@ -339,6 +346,7 @@ class Window(QWidget):
         for box in (self.main_qty, self.only_qty):
             box.valueChanged.connect(self.refresh)
         self.base.valueChanged.connect(self.save_base)
+        self.cme_margin.valueChanged.connect(self.save_cme_margin)
         self.base.lineEdit().returnPressed.connect(self.save_base)
         for box in (self.main_fee, self.micro_fee):
             box.valueChanged.connect(self.save_fees)
@@ -468,6 +476,23 @@ class Window(QWidget):
     def base_of(self, ticker):
         """종목의 본주 레버리지(정수). 입력한 적이 없으면 5배."""
         return max(round(float(self.settings.value(f"{ticker}/base", 5))), 1)
+
+    def save_cme_margin(self, value):
+        self.settings.setValue(f"{self.ticker}/cme_margin", value)
+        self.refresh()
+
+    def update_base(self):
+        """CME 증거금이 있으면 본주 시세로 레버리지(정수)를 자동으로 맞춘다."""
+        margin, quote = self.cme_margin.value(), self.quotes.get(self.codes()[0])
+        self.base.setEnabled(not margin)
+        if not margin or not quote or not all(quote):
+            return
+        value = whole_leverage(sum(quote) / 2, margin)
+        if value != self.base.value() or not self.settings.contains(f"{self.ticker}/base"):
+            self.base.blockSignals(True)
+            self.base.setValue(value)
+            self.base.blockSignals(False)
+            self.settings.setValue(f"{self.ticker}/base", value)
 
     def save_base(self, *_):
         self.settings.setValue(f"{self.ticker}/base", self.base.value())
@@ -730,6 +755,10 @@ class Window(QWidget):
         self.base.blockSignals(True)
         self.base.setValue(self.base_of(ticker))
         self.base.blockSignals(False)
+        self.cme_margin.blockSignals(True)
+        self.cme_margin.setValue(int(self.settings.value(
+            f"{ticker}/cme_margin", CME_MARGIN.get(ticker, 0))))
+        self.cme_margin.blockSignals(False)
         found = {}
         for prefix, box in (("S", self.main_code), ("X", self.micro_code)):
             found[prefix] = self.broker.codes_for(prefix + ticker) if self.broker else []
@@ -878,10 +907,11 @@ class Window(QWidget):
         for code, widget in zip(self.codes(), (self.main_quote, self.micro_quote)):
             quote = self.quotes.get(code)
             widget.setText(f"매수 {quote[0]}   매도 {quote[1]}" if quote else "시세 없음")
+        self.update_base()
         self.base_label.setText(f"{self.ticker} 본주 레버리지(배)")
         self.base_notice.setText(
             "" if self.settings.contains(f"{self.ticker}/base")
-            else "이 종목의 레버리지를 입력하고 Enter를 누르세요 (지금은 5배로 계산)")
+            else "CME 증거금이나 레버리지를 입력하고 Enter를 누르세요 (지금은 5배로 계산)")
         manual = self.price_mode.currentIndex() == MANUAL
         live = self.order_price(BUY)
         if not manual and live:  # 자동일 때는 현재 주문 가격을 보여준다
