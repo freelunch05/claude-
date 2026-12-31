@@ -131,12 +131,49 @@ def test_sell_and_leverage_button(window):
     broker = kiwoom()
     w = window(broker)
     w.main_qty.setValue(2)
-    w.leverage_group.button(5).click()
-    assert w.big_leverage.text() == "1.67배"
+    w.leverage_group.button(4).click()
+    assert w.big_leverage.text() == "2.14배"
     w.side_buttons[SELL].click()
     main, micro = (c[1] for c in broker.ocx.calls)
-    assert (main[3], main[5], micro[3], micro[5]) == (1, 2, 2, 10)
+    assert (main[3], main[5], micro[3], micro[5]) == (1, 2, 2, 8)
     assert main[6] == micro[6] == "179.99"
+
+
+def test_five_buttons_follow_each_tickers_leverage(window):
+    w = window(kiwoom())
+
+    def labels():
+        return [b.text().split("배")[0] for b in w.leverage_group.buttons()[:5]]
+
+    w.main_fee.setValue(2.5)
+    assert w.base_notice.text()  # 수수료만 바꿔서는 입력된 것으로 보지 않는다
+    w.base.setValue(3)
+    assert labels() == ["3.00", "2.45", "2.00", "1.62", "1.29"]
+    assert not w.base_notice.text()
+    w.ticker_buttons["TSLA"].click()
+    assert labels() == ["5.00", "4.09", "3.33", "2.69", "2.14"]
+    assert w.base_notice.text()
+    w.ticker_buttons["NVDA"].click()
+    assert labels()[0] == "3.00"
+
+
+def test_micro_only_sends_one_micro_order(window):
+    broker = kiwoom()
+    w = window(broker)
+    w.leverage_group.button(app_module.MICRO_ONLY).click()
+    assert not w.side_buttons[BUY].isEnabled()  # 마이크로 시세가 아직 없다
+    w.on_quote("XNVDAH27", D("179.97"), D("180.02"))
+    w.only_qty.setValue(4)
+    assert w.main_qty.value() == 1
+    assert w.big_leverage.text() == "5.00배"
+    assert w.big_exposure.text() == "$7,201"  # 40주 x 180.02
+    assert w.big_cost.text() == "$9.92"  # 수수료 4 x 0.99 x 2 + 스프레드 0.05 x 40
+    w.side_buttons[BUY].click()
+    (call,) = broker.ocx.calls
+    assert call[1][3:7] == [2, "XNVDAH27", 4, "180.02"]
+    fill(w)
+    assert balance(w)[0][:4] == ["NVDA", "매수", "+0", "+4"]
+    assert balance(w)[0][5:] == ["5.00배", "$9.92"]
 
 
 def test_manual_price_keeps_two_decimals(window):

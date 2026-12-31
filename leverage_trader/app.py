@@ -16,6 +16,9 @@ from core import BUY, SELL, Plan, Position, leverage_of, opposite
 
 SETTINGS_FILE = Path(__file__).with_name("settings.ini")
 DEFAULT_TICKERS = ["NVDA", "TSLA"]
+# 본주 1계약당 마이크로 최대 수. 5개부터는 마이크로만 사는 편이 비용과 증거금이 덜 든다.
+MAX_MICRO = 4
+MICRO_ONLY = MAX_MICRO + 1  # "마이크로만" 버튼 번호
 TAKE, JOIN, MANUAL = range(3)  # 가격 방식
 
 STYLE = """
@@ -142,10 +145,10 @@ class Window(QWidget):
         ticker_layout.addLayout(ticker_line)
         ticker_layout.addLayout(code_grid)
 
-        # 2. 레버리지: 본주 1계약당 마이크로 0~9계약
+        # 2. 레버리지: 본주 1계약당 마이크로 0~4계약
         self.leverage_group = QButtonGroup(self)
         leverage_row = QHBoxLayout()
-        for n in range(10):
+        for n in range(MICRO_ONLY + 1):
             button = QPushButton()
             button.setCheckable(True)
             button.setChecked(n == self.micro_per_main)
@@ -154,16 +157,28 @@ class Window(QWidget):
         self.leverage_group.buttonClicked[int].connect(self.set_leverage)
         self.main_qty = QSpinBox()
         self.main_qty.setRange(1, 1000)
+        self.only_qty = QSpinBox()  # "마이크로만"일 때의 계약 수
+        self.only_qty.setRange(1, 1000)
+        self.qty_label = QLabel()
         self.price_mode = QComboBox()
-        self.price_mode.addItems(["본주 상대호가", "본주 내 호가", "직접 입력"])
+        self.price_mode.addItems(["상대호가", "내 호가", "직접 입력"])
         self.price = money_box(0)
+        self.base = money_box(5, 2, 100, 0.5)
+        self.base.setMinimum(0.01)
+        self.base_notice = label("warning")
+        base_row = QHBoxLayout()
+        self.base_label = QLabel()
+        for w in (self.base_label, self.base, self.base_notice):
+            base_row.addWidget(w)
+        base_row.addStretch()
         size_row = QHBoxLayout()
-        for w in (QLabel("본주 계약 수"), self.main_qty, QLabel("가격"),
+        for w in (self.qty_label, self.main_qty, self.only_qty, QLabel("가격"),
                   self.price_mode, self.price):
             size_row.addWidget(w)
         size_row.addStretch()
         leverage_box = QGroupBox("2. 레버리지")
         leverage_layout = QVBoxLayout(leverage_box)
+        leverage_layout.addLayout(base_row)
         leverage_layout.addLayout(leverage_row)
         leverage_layout.addLayout(size_row)
 
@@ -209,17 +224,15 @@ class Window(QWidget):
         self.balance = make_table(
             ["종목", "방향", "본주", "마이크로", "순 익스포저", "레버리지",
              "왕복 거래비용"], 95)
-        self.balance.setColumnWidth(4, 190)
+        for column in range(6):
+            self.balance.setColumnWidth(column, 180 if column == 4 else 90)
         balance_box = QGroupBox("잔고 (이 프로그램에서 체결된 주문만)")
         QVBoxLayout(balance_box).addWidget(self.balance)
         self.table = make_table(["종목", "방향", "수량", "가격", "체결", "상태"], 100)
 
-        self.base = money_box(5, 2, 100, 0.5)
-        self.base.setMinimum(0.01)
         self.main_fee = money_box(float(self.settings.value("main_fee", 1.99)))
         self.micro_fee = money_box(float(self.settings.value("micro_fee", 0.99)))
         setup = QFormLayout()
-        setup.addRow("이 종목의 본주 레버리지(배)", self.base)
         setup.addRow("본주 편도 수수료($/계약)", self.main_fee)
         setup.addRow("마이크로 편도 수수료($/계약)", self.micro_fee)
         setup_box = QGroupBox("설정 (자동 저장)")
@@ -241,16 +254,21 @@ class Window(QWidget):
         self.resize(860, 900)
 
         self.price_mode.currentIndexChanged.connect(self.refresh)
-        for box in (self.main_qty, self.price):
+        for box in (self.main_qty, self.only_qty, self.price):
             box.valueChanged.connect(self.refresh)
-        for box in (self.base, self.main_fee, self.micro_fee):
-            box.valueChanged.connect(self.save_settings)
+        self.base.valueChanged.connect(self.save_base)
+        self.base.lineEdit().returnPressed.connect(self.save_base)
+        for box in (self.main_fee, self.micro_fee):
+            box.valueChanged.connect(self.save_fees)
 
     def note(self, text):
         self.log.appendPlainText(f"{time.strftime('%H:%M:%S')}  {text}")
 
-    def save_settings(self):
+    def save_base(self, *_):
         self.settings.setValue(f"{self.ticker}/base", self.base.value())
+        self.refresh()
+
+    def save_fees(self, *_):
         self.settings.setValue("main_fee", self.main_fee.value())
         self.settings.setValue("micro_fee", self.micro_fee.value())
         self.refresh()
@@ -349,8 +367,8 @@ class Window(QWidget):
                 self.settings.setValue(f"{self.ticker}/{prefix}", code)
             # 다른 종목을 보고 있어도 보유 종목의 익스포저가 계속 갱신되게 한다.
             held = self.positions()
-            mains = [o.code for o in self.sent if o.tag[0] == "M" and o.ticker in held]
-            wanted = dict.fromkeys(c for c in (*codes, *mains) if c)
+            held_codes = [o.code for o in self.sent if o.ticker in held]
+            wanted = dict.fromkeys(c for c in (*codes, *held_codes) if c)
             self.broker.subscribe(list(wanted))
         self.refresh()
 
@@ -363,18 +381,31 @@ class Window(QWidget):
         self.micro_per_main = micro_per_main
         self.refresh()
 
+    @property
+    def micro_only(self):
+        return self.micro_per_main == MICRO_ONLY
+
+    def lead_code(self):
+        """가격 기준이 되는 종목: 보통은 본주, 마이크로만 거래할 때는 마이크로."""
+        return self.codes()[1 if self.micro_only else 0]
+
     def order_price(self, side):
         mode = self.price_mode.currentIndex()
         if mode == MANUAL:
             return dec(self.price)
-        quote = self.quotes.get(self.codes()[0])
+        quote = self.quotes.get(self.lead_code())
         if not quote:
             return Decimal(0)
         bid, ask = quote
         return ask if (side == BUY) == (mode == TAKE) else bid
 
     def plan(self, side):
-        bid, ask = self.quotes.get(self.codes()[0], (None, None))
+        bid, ask = self.quotes.get(self.lead_code(), (None, None))
+        if self.micro_only:  # 틱 가치와 수수료가 마이크로 값인 한 다리 주문
+            return Plan(
+                side, self.only_qty.value(), 0, self.order_price(side),
+                dec(self.base), dec(self.micro_fee), Decimal(0), bid, ask,
+                main_tick_value=Decimal("0.1"))
         return Plan(
             side, self.main_qty.value(), self.main_qty.value() * self.micro_per_main,
             self.order_price(side), dec(self.base), dec(self.main_fee),
@@ -389,7 +420,7 @@ class Window(QWidget):
             signed = order.filled * (1 if order.side == BUY else -1)
             entry = held.setdefault(order.ticker, {"M": 0, "X": 0})
             entry[order.tag[0]] += signed
-            if order.tag[0] == "M":
+            if order.tag[0] == "M" or "code" not in entry:
                 entry["code"] = order.code
             entry["price"] = order.price
         result = {}
@@ -397,7 +428,7 @@ class Window(QWidget):
             if entry["M"] or entry["X"]:
                 # 아직 시세가 없으면 마지막 체결 주문의 가격으로 표시한다.
                 bid, ask = self.marks.get(
-                    entry.get("code"), (entry["price"], entry["price"]))
+                    entry["code"], (entry["price"], entry["price"]))
                 result[ticker] = Position(
                     entry["M"], entry["X"],
                     Decimal(str(self.settings.value(f"{ticker}/base", 5))),
@@ -418,19 +449,33 @@ class Window(QWidget):
         for code, widget in zip(self.codes(), (self.main_quote, self.micro_quote)):
             quote = self.quotes.get(code)
             widget.setText(f"매수 {quote[0]}   매도 {quote[1]}" if quote else "시세 없음")
+        self.base_label.setText(f"{self.ticker} 본주 레버리지(배)")
+        self.base_notice.setText(
+            "" if self.settings.contains(f"{self.ticker}/base")
+            else "이 종목의 레버리지를 입력하고 Enter를 누르세요 (지금은 5배로 계산)")
         self.price.setEnabled(self.price_mode.currentIndex() == MANUAL)
-        for n in range(10):
+        for n in range(MAX_MICRO + 1):
             self.leverage_group.button(n).setText(
                 f"{leverage_of(dec(self.base), Decimal(n) / 10):.2f}배\n마이크로 {n}")
+        self.leverage_group.button(MICRO_ONLY).setText(
+            f"{dec(self.base):.2f}배\n마이크로만")
+        self.qty_label.setText(
+            "마이크로 계약 수" if self.micro_only else "본주 계약 수")
+        self.main_qty.setVisible(not self.micro_only)
+        self.only_qty.setVisible(self.micro_only)
 
         p = self.plan(BUY)
         self.big_leverage.setText(f"{p.leverage:.2f}배")
+        legs = (f"마이크로 {p.main_qty}계약만" if self.micro_only
+                else f"본주 {p.main_qty} : 마이크로 {p.micro_qty} 반대")
         self.sub_leverage.setText(
-            f"본주 {p.main_qty} : 마이크로 {p.micro_qty} 반대\n"
+            f"{legs}\n"
             f"전체 증거금 약 ${p.margin:,.0f} 기준")
         self.big_exposure.setText(f"${p.net_exposure:,.0f}")
+        parts = (f"마이크로 ${p.main_exposure:,.0f}" if self.micro_only else
+                 f"본주 ${p.main_exposure:,.0f} − 마이크로 ${p.micro_exposure:,.0f}")
         self.sub_exposure.setText(
-            f"본주 ${p.main_exposure:,.0f} − 마이크로 ${p.micro_exposure:,.0f}\n"
+            f"{parts}\n"
             f"{p.net_shares:.0f}주 상당")
         if p.total_cost is None:
             self.big_cost.setText(f"${p.fees:.2f}+")
@@ -447,8 +492,10 @@ class Window(QWidget):
         self.problems.setText(" ".join(errors) if self.broker else "먼저 접속하세요.")
         for side, button in self.side_buttons.items():
             price = self.order_price(side)
-            button.setText(f"{side}  {price if price else '-'}\n마이크로 "
-                           f"{p.micro_qty} {opposite(side)}")
+            legs = (f"마이크로 {p.main_qty}계약만" if self.micro_only else
+                    f"본주 {p.main_qty} {side} + 마이크로 {p.micro_qty} {opposite(side)}"
+                    if p.micro_qty else f"본주 {p.main_qty}계약만")
+            button.setText(f"{side}  {price if price else '-'}\n{legs}")
             button.setEnabled(
                 bool(self.account.currentText()) and not busy
                 and not self.plan(side).errors())
@@ -463,7 +510,7 @@ class Window(QWidget):
         main, micro = self.codes()
         if plan.micro_qty and main[1:] != micro[1:]:
             found.append("두 종목코드의 티커 또는 만기가 달라 보입니다.")
-        quote = self.quotes.get(main)
+        quote = self.quotes.get(self.lead_code())
         if not quote:
             found.append("실시간 시세 없이 주문합니다.")
         elif abs(plan.price - quote[0]) > quote[0] * Decimal("0.03"):
@@ -471,15 +518,17 @@ class Window(QWidget):
         return found
 
     def send_orders(self, side):
-        plan, (main, micro) = self.plan(side), self.codes()
+        plan, micro = self.plan(side), self.codes()[1]
         account = self.account.currentText()
         if plan.errors() or self.has_open_orders() or not account:
             return
-        if not main or (plan.micro_qty and not micro):
+        lead = self.lead_code()
+        if not lead or (plan.micro_qty and not micro):
             self.note("종목코드를 입력하세요.")
             return
         stamp = str(time.time_ns())
-        orders = [Order("M" + stamp, account, main, side, plan.main_qty, plan.price,
+        kind = "X" if self.micro_only else "M"
+        orders = [Order(kind + stamp, account, lead, side, plan.main_qty, plan.price,
                         self.ticker)]
         if plan.micro_qty:
             orders.append(Order("X" + stamp, account, micro, opposite(side),
