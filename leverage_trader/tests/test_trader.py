@@ -85,6 +85,13 @@ def test_kiwoom_order_codes_are_overseas_ones():
     assert sell[3] == 1
 
 
+def test_cancel_follows_the_official_example():
+    broker, o = kiwoom(), order(BUY)
+    o.order_no = "200061"
+    broker.cancel(o)  # 가이드: SendOrder(..., 4, 종목, 수량, "0", "0", "0", 원주문번호)
+    assert broker.ocx.calls[-1][1][3:] == [4, "XNVDAH27", 3, "0", "0", "0", "200061"]
+
+
 def test_fill_and_cancel_tracking():
     broker, o = kiwoom(), order()
     broker.send(o)
@@ -623,6 +630,9 @@ def test_kiwoom_last_price_signal():
     broker.ocx.dynamicCall = lambda name, *args: {10: "-181.25"}.get(args[-1], "")
     broker._on_real("SNVDAH27", "해외선물시세", "")
     assert seen == [("SNVDAH27", D("181.25"))]
+    broker.ocx.dynamicCall = lambda name, *args: {10: "181'08", 140: "-181.50"}.get(args[-1], "")
+    broker._on_real("SNVDAH27", "해외선물시세", "")
+    assert seen[-1] == ("SNVDAH27", D("181.50"))  # 진법 표기가 아닌 현재가를 쓴다
 
 
 def test_balance_uses_real_margin_from_kiwoom(window):

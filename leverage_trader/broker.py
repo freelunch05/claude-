@@ -151,7 +151,7 @@ class KiwoomBroker(Broker):
     PROG_ID = "KFOPENAPI.KFOpenAPICtrl.1"
     NEW = {"매도": 1, "매수": 2}
     CANCEL = {"매도": 3, "매수": 4}
-    MARKET, LIMIT = "1", "2"
+    MARKET, LIMIT, NO_PRICE = "1", "2", "0"  # NO_PRICE: 가이드의 취소 예시 값
     QUOTE_TR = "opt10001"  # 종목정보조회. 조회한 종목은 실시간 시세가 이어서 들어온다.
     FUNDS_TR = "opw30009"  # 예수금및증거금현황조회
     # 출력 항목 이름은 확인되지 않은 후보다. 없는 이름이면 빈 값이 와서 None이 된다.
@@ -169,7 +169,7 @@ class KiwoomBroker(Broker):
         "average": ("평균단가", "평균가", "평균가격", "약정단가", "약정가", "매입단가",
                     "체결평균가", "체결가격"),
     }
-    FID_LAST = 10
+    FID_LAST, FID_LAST_RAW = 140, 10  # 현재가, 현재가(진법)
     # 1~5호가는 번호가 이어진다: 가격 41~45 / 51~55, 잔량 61~65 / 71~75
     FID_ASK1, FID_BID1, FID_ASK_QTY1, FID_BID_QTY1 = 41, 51, 61, 71
     CHEJAN_CODE, CHEJAN_ORDER_NO, CHEJAN_QTY = 9001, 9203, 900
@@ -236,7 +236,7 @@ class KiwoomBroker(Broker):
 
         kind = str(_real_type).strip()
         if kind == "해외선물시세":
-            last = price(self.FID_LAST)
+            last = price(self.FID_LAST) or price(self.FID_LAST_RAW)
             if last:
                 self.last.emit(str(code).strip(), last)
         if kind != "해외선물호가":
@@ -272,7 +272,8 @@ class KiwoomBroker(Broker):
                 "영웅문 글로벌에서 직접 취소하세요.")
             return -1
         result = self._send(order, self.CANCEL[order.side],
-                            order.qty - order.filled, "0", order.order_no)
+                            order.qty - order.filled, "0", order.order_no,
+                            self.NO_PRICE)
         if result == 0:
             order.cancel_requested, order.status = True, "취소 요청"
         else:
