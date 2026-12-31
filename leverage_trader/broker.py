@@ -28,6 +28,7 @@ class Order:
     fill_value: Decimal = Decimal(0)  # 체결가 x 수량의 합 (0이면 체결가 모름)
     whole_fee: Decimal | None = None  # 한 번에 전량 체결됐을 때의 주문 수수료
     cancel_requested: bool = False
+    market: bool = False  # 시장가. 이때 price는 주문 순간의 상대호가(참고값)
 
     @property
     def average(self):
@@ -102,6 +103,8 @@ class SimBroker(Broker):
         for order in list(self.orders.values()):
             if order.done:
                 continue
+            if order.market:
+                order.price = ask if order.side == BUY else bid
             if order.price >= ask if order.side == BUY else order.price <= bid:
                 order.filled, order.status, order.done = order.qty, "체결", True
                 self._settle(order)
@@ -147,7 +150,7 @@ class KiwoomBroker(Broker):
     PROG_ID = "KFOPENAPI.KFOpenAPICtrl.1"
     NEW = {"매도": 1, "매수": 2}
     CANCEL = {"매도": 3, "매수": 4}
-    LIMIT = "2"
+    MARKET, LIMIT = "1", "2"
     QUOTE_TR = "opt10001"  # 종목정보조회. 조회한 종목은 실시간 시세가 이어서 들어온다.
     FUNDS_TR = "opw30009"  # 예수금및증거금현황조회
     # 출력 항목 이름은 확인되지 않은 후보다. 없는 이름이면 빈 값이 와서 None이 된다.
@@ -243,9 +246,9 @@ class KiwoomBroker(Broker):
                             levels(self.FID_ASK1, self.FID_ASK_QTY1),
                             levels(self.FID_BID1, self.FID_BID_QTY1))
 
-    def _send(self, order, kind, qty, price, original):
+    def _send(self, order, kind, qty, price, original, hoga=LIMIT):
         args = [order.tag, "2001", order.account, kind, order.code, qty,
-                price, "0", self.LIMIT, original]
+                price, "0", hoga, original]
         return self.ocx.dynamicCall(
             "SendOrder(QString, QString, QString, int, QString, int, "
             "QString, QString, QString, QString)", args)
@@ -253,7 +256,9 @@ class KiwoomBroker(Broker):
     def send(self, order):
         self.orders[order.tag] = order
         result = self._send(
-            order, self.NEW[order.side], order.qty, str(order.price), "")
+            order, self.NEW[order.side], order.qty,
+            "0" if order.market else str(order.price), "",
+            self.MARKET if order.market else self.LIMIT)
         if result != 0:
             order.status, order.done = f"전송 실패 (코드 {result})", True
         return result

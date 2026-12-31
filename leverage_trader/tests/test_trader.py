@@ -862,3 +862,56 @@ def test_stale_balance_answer_is_asked_again(window):
     fill(w)
     broker.positions.emit("ACC", old)  # 청산 전에 요청한 답이 늦게 왔다
     assert balance(w) == []
+
+
+def test_market_toggle_sends_market_orders_when_spreads_are_tight(window):
+    broker = kiwoom()
+    w = window(broker)
+    w.market.click()
+    assert not w.side_buttons[BUY].isEnabled()  # 마이크로 시세가 아직 없다
+    w.on_quote("XNVDAH27", D("180.00"), D("180.12"))
+    assert not w.side_buttons[BUY].isEnabled() and "12틱" in w.market_notice.text()
+    w.on_quote("XNVDAH27", D("180.00"), D("180.11"))
+    assert w.side_buttons[BUY].isEnabled()  # 11틱까지 허용
+    w.side_buttons[BUY].click()
+    sent = [c[1] for c in broker.ocx.calls if c[0].startswith("SendOrder")]
+    # 매수 2 / 매도 1, 가격 0, 거래구분 1(시장가)
+    assert [(c[3], c[4], c[5], c[6], c[8]) for c in sent] == [
+        (2, "SNVDAH27", 1, "0", "1"), (1, "XNVDAH27", 3, "0", "1")]
+    assert [o.price for o in w.active] == [D("180.01"), D("180.00")]
+
+
+def test_market_close_needs_no_price_and_rechecks_spread(window, monkeypatch):
+    broker = kiwoom()
+    w = window(broker)
+    broker.positions.emit("ACC", [("SNVDAH27", 1, D("180.00")), ("XNVDAH27", -3, D("180.00"))])
+    w.balance.cellClicked.emit(0, 0)
+    w.on_quote("SNVDAH27", D("181.00"), D("181.02"))
+    w.on_quote("XNVDAH27", D("181.00"), D("181.03"))
+    w.market.click()
+    assert w.closing and w.close_btn.isEnabled() and "시장가" in w.close_btn.text()
+    w.confirm.setChecked(True)
+
+    def widen(*_):
+        w.on_quote("XNVDAH27", D("180.50"), D("181.03"))
+        return True
+
+    monkeypatch.setattr(w, "ask", widen)
+    w.close_btn.click()
+    assert not w.sent and "53틱" in w.status.text()
+    w.on_quote("XNVDAH27", D("181.00"), D("181.03"))
+    monkeypatch.setattr(w, "ask", lambda *_: True)
+    w.close_btn.click()
+    assert [(o.code, o.side, o.qty, o.market) for o in w.active] == [
+        ("SNVDAH27", SELL, 1, True), ("XNVDAH27", BUY, 3, True)]
+
+
+def test_market_off_returns_to_limit(window):
+    w = window(kiwoom())
+    w.price.setValue(150)
+    w.market.click()
+    assert w.price_mode.currentIndex() != app_module.MANUAL and not w.price.isEnabled()
+    w.market.click()
+    w.side_buttons[BUY].click()
+    assert w.price.isEnabled() and not any(o.market for o in w.active)
+    assert not window(kiwoom()).market.isChecked()
