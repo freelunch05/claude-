@@ -74,3 +74,15 @@ def readable(text):
     """문장 속 종목코드와 저장된 "NVDA H27" 표기를 화면용 이름으로 바꾼다."""
     text = CODE.sub(lambda m: leg_name(m[0]), str(text))
     return STORED.sub(lambda m: contract_name(m[1], m[2]), text)
+
+
+def split_label(label):
+    """"NVDA H27 본주 매수 1, TSLA H27 ..." -> (종목들, 개수들). 거래가 아니면 (문구, "")."""
+    names, counts = [], []
+    for part in label.split(", "):
+        match = STORED.match(part)
+        if not match:
+            return label, ""
+        names.append(contract_name(match[1], match[2]))
+        counts.append(part[match.end():].strip())
+    return ", ".join(dict.fromkeys(names)), ", ".join(counts)

@@ -17,13 +17,15 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from broker import KiwoomBroker, Order, SimBroker
-from core import BUY, SELL, Leg, Plan, Position, leverage_of, mark_price, opposite, with_real_margin
-from chart import AssetChart
+from core import (
+    BUY, SELL, Leg, Plan, Position, leverage_of, mark_price, opposite, traded_margin,
+    with_real_margin)
+from chart import AssetChart, money
 from contracts import month_choices, month_part, product_code, split_code
 from entry import EntryMargins
 from history import History, Snapshot, Store, Trade
 from margins import CME_MARGIN, whole_leverage
-from names import contract_name, find_ticker, leg_name, month_text, readable, stock_name
+from names import contract_name, find_ticker, leg_name, month_text, readable, split_label, stock_name
 from orderbook import OrderBook
 from rates import fetch_rate
 
@@ -154,7 +156,8 @@ class Window(QWidget):
         self.history, self.trades = History(), Store()
         self.funds = {}  # 통화 -> 마지막 조회값
         self.funds_new = set()  # 이번 요청에서 응답이 온 통화
-        self.pending_labels = []  # 다음 조회 결과와 함께 기록할 거래
+        self.record_tries = 0
+        self.pending = []  # 다음 조회 결과와 함께 기록할 거래
         self.recorded = None  # 이미 기록 예약한 주문 묶음
         # 편도 수수료($/계약). 체결 통보에 키움 값이 오면 그 값으로 바뀐다.
         self.fees = {"M": Decimal(self.settings.value("fee_M", "1.99")),
@@ -558,7 +561,7 @@ class Window(QWidget):
         head.addWidget(self.period, 1)
         head.addWidget(self.rate_label)
         self.history_table = make_table(
-            ["일시", "내용", "총 자산", "증감액", "증감률", "누적"])
+            ["일시", "종목", "개수", "증거금", "증감액", "증감률", "누적 (총 자산)"])
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 6, 0, 0)
@@ -635,7 +638,7 @@ class Window(QWidget):
         self.closing = self.asked_fills = None
         self.entry = EntryMargins(
             "{}" if self.practice else self.settings.value(self.entry_key(), "{}"))
-        self.pending_labels.clear()
+        self.pending.clear()
         self.show_funds()
         self.show_history()
         self.show_trades()
@@ -753,19 +756,37 @@ class Window(QWidget):
         rate, account = self.rate, self.account.currentText()
         if krw is None or usd is None or not rate:
             return
+        if self.before is not None and not self.practice:
+            return  # 체결이 계좌에 반영되고 증거금이 확인된 뒤에 기록한다
         past = self.history.of(account)
-        if self.pending_labels:
-            text = ", ".join(self.pending_labels)
+        if (self.pending and past and (past[-1].krw, past[-1].usd) == (krw, usd)
+                and self.record_tries < 4):  # 손익과 수수료가 아직 반영되지 않았다
+            self.record_tries += 1
+            self.funds_timer.start(2000)
+            return
+        self.record_tries = 0
+        opened, closed, exact = Decimal(0), Decimal(0), True
+        if self.pending:
+            text = ", ".join(label for label, *_ in self.pending)
+            positions = self.positions()
+            for _, before, filled in self.pending:
+                key = (filled[0].ticker, filled[0].month)
+                after = positions.get(key)
+                new, old = traded_margin(before, after, [
+                    (o.tag[0], o.filled if o.side == BUY else -o.filled, o.average)
+                    for o in filled])
+                opened, closed = opened + new, closed + old
+                exact = exact and not (new and not after.exact or old and not before.exact)
         elif not past:
             text = "접속 (시작 자산)"
         elif (past[-1].krw, past[-1].usd) != (krw, usd):
             text = "접속 (입출금/외부 거래 등)"
         else:
             return
-        self.pending_labels.clear()
+        self.pending.clear()
         self.history.add(Snapshot(
             datetime.now().isoformat(timespec="seconds"), account, text,
-            krw, usd, rate))
+            krw, usd, rate, opened, closed, exact))
         self.show_history()
 
     def queue_trade_record(self):
@@ -779,8 +800,9 @@ class Window(QWidget):
             legs = " / ".join(
                 f"{'본주' if o.tag[0] == 'M' else '마이크로'} {o.side} {o.filled}"
                 for o in filled)
-            self.pending_labels.append(
-                f"{filled[0].ticker} {filled[0].month} {legs}")
+            self.pending.append((
+                f"{filled[0].ticker} {filled[0].month} {legs}",
+                self.before.position if self.before else None, filled))
             self.funds_timer.start(1500)
 
     def learn_fee(self, order):
@@ -833,7 +855,9 @@ class Window(QWidget):
         account = self.account.currentText()
         rows = (self.history.by_day if self.view.currentIndex()
                 else self.history.by_trade)(account)
-        rows = [replace(row, label=readable(row.label)) for row in rows]
+        named = [split_label(row.label) for row in rows]
+        rows = [replace(row, label=name, count=row.count or count)
+                for row, (name, count) in zip(rows, named)]
         self.chart.set_rows(rows)
         self.history_table.setRowCount(len(rows))
 
@@ -841,13 +865,16 @@ class Window(QWidget):
             return "-" if value is None else f"{value:{form}}{unit}"
 
         for i, row in enumerate(reversed(rows)):  # 최신이 위
-            cells = (row.when, row.label, f"₩{row.total:,.0f}",
-                     signed(row.change, "+,.0f"), signed(row.percent, "+.2f", "%"),
+            margin = "-" if row.margin is None else (
+                ("" if row.exact else "약 ") + money(row.margin))
+            cells = (row.when, row.label, row.count, margin,
+                     "-" if row.change is None else money(row.change, True),
+                     signed(row.percent, "+.2f", "%"),
                      signed(row.cumulative, "+.2f", "%"))
             for column, value in enumerate(cells):
                 self.history_table.setItem(i, column, QTableWidgetItem(value))
         periods = (("1일", 1), ("1주", 7), ("1개월", 30), ("전체", None))
-        self.period.setText("    ".join(
+        self.period.setText("총 자산    " + "    ".join(
             f"{name} {signed(self.history.since(account, days), '+.2f', '%')}"
             for name, days in periods))
 

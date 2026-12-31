@@ -13,6 +13,13 @@ class Snapshot:
     krw: Decimal
     usd: Decimal
     rate: Decimal  # 원/달러
+    opened: Decimal = Decimal(0)  # 이 거래로 새로 넣은 증거금($). 0이면 없음 또는 모름
+    closed: Decimal = Decimal(0)  # 이 거래로 청산한 몫의 증거금($)
+    exact: bool = True  # 증거금이 키움 실제 값인지 (아니면 "약")
+
+    @property
+    def is_trade(self):
+        return not self.label.startswith("접속")
 
     @property
     def total(self):
@@ -39,10 +46,13 @@ class Trade:
 class Row:
     when: str
     label: str
-    total: Decimal
-    change: Decimal | None  # 직전 행 대비 증감액
-    percent: Decimal | None
-    cumulative: Decimal | None  # 첫 기록 대비 %
+    total: Decimal  # 그래프용 총 자산(원)
+    margin: Decimal | None  # 거래에 넣었던 증거금($)
+    exact: bool
+    change: Decimal | None  # 증감액($). 환율 변동은 뺀다
+    percent: Decimal | None  # 증거금 대비 %
+    cumulative: Decimal | None  # 첫 기록 대비 총 자산 %
+    count: str = ""  # 날짜별 보기의 거래 건수
 
 
 def percent(new, old):
@@ -60,7 +70,7 @@ class Store:
         if path and path.exists():
             for line in path.read_text(encoding="utf-8").splitlines():
                 raw = json.loads(line)
-                raw.update({key: Decimal(raw[key]) for key in numbers})
+                raw.update({key: Decimal(raw[key]) for key in numbers if key in raw})
                 self.items.append(self.kind(**raw))
 
     def add(self, item):
@@ -79,18 +89,27 @@ class History(Store):
 
     def by_trade(self, account):
         items = self.of(account)
-        return _rows([(s.time.replace("T", " "), s.label, s.total) for s in items],
-                     items)
+        return [_row(s.time.replace("T", " "), s.label, s, items[0],
+                     s.opened + s.closed, s.exact, change)
+                for s, change in zip(items, _changes(items))]
 
     def by_day(self, account):
-        """하루의 마지막 자산을 전날 마지막 자산과 비교한다. 첫날은 첫 기록과 비교한다."""
+        """하루 거래를 한 줄로 묶는다. 거래한 날의 증감에는 입출금을 넣지 않는다."""
         items, days = self.of(account), {}
-        for s in items:
-            total, trades = days.get(s.day, (None, 0))
-            days[s.day] = (s.total, trades + (not s.label.startswith("접속")))
-        return _rows([(day, f"거래 {trades}건", total)
-                      for day, (total, trades) in days.items()],
-                     items, first_base=True)
+        for s, change in zip(items, _changes(items)):
+            days.setdefault(s.day, []).append((s, change))
+        rows = []
+        for day, pairs in days.items():
+            trades = [(s, c) for s, c in pairs if s.is_trade]
+            changes = [c for _, c in trades or pairs if c is not None]
+            # 같은 증거금을 진입과 청산에서 두 번 세지 않는다.
+            margin = max(sum(s.opened for s, _ in trades), sum(s.closed for s, _ in trades))
+            if any(not s.opened + s.closed for s, _ in trades):
+                margin = 0  # 증거금을 모르는 예전 기록이 섞이면 비율이 틀린다
+            rows.append(_row(day, ", ".join(s.label for s, _ in trades), pairs[-1][0],
+                             items[0], margin, all(s.exact for s, _ in trades),
+                             sum(changes) if changes else None, f"거래 {len(trades)}건"))
+        return rows
 
     def since(self, account, days, now=None):
         """days일 전의 자산 대비 증감률. 그만큼 오래된 기록이 없으면 None."""
@@ -104,14 +123,13 @@ class History(Store):
         return percent(items[-1].total, old[-1].total) if old else None
 
 
-def _rows(entries, items, first_base=False):
-    rows, first = [], items[0].total if items else None
-    previous = first if first_base else None
-    for when, label, total in entries:
-        rows.append(Row(
-            when, label, total,
-            None if previous is None else total - previous,
-            None if previous is None else percent(total, previous),
-            percent(total, first)))
-        previous = total
-    return rows
+def _changes(items):
+    """직전 기록 대비 달러 증감. 환율 변동이 거래 손익으로 보이지 않게 환산은 지금 환율로 한다."""
+    return [None] * bool(items) + [
+        s.usd - p.usd + (s.krw - p.krw) / s.rate for p, s in zip(items, items[1:])]
+
+
+def _row(when, label, last, first, margin, exact, change, count=""):
+    return Row(when, label, last.total, margin or None, exact, change,
+               change / margin * 100 if margin and change is not None else None,
+               percent(last.total, first.total), count)

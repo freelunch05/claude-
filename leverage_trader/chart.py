@@ -7,6 +7,11 @@ SURFACE, GRID = QColor("#14171c"), QColor("#3a424e")
 INK, MUTED, LINE = QColor("#f2f4f7"), QColor("#b9c1cc"), QColor("#3987e5")
 
 
+def money(value, sign=False):
+    mark = "-" if value < 0 else "+" if sign else ""
+    return f"{mark}${abs(value):,.2f}"
+
+
 class AssetChart(QWidget):
     def __init__(self):
         super().__init__()
@@ -94,12 +99,12 @@ class AssetChart(QWidget):
         p.setPen(QPen(MUTED, 1))
         p.drawLine(QPointF(point.x(), plot.top()), QPointF(point.x(), plot.bottom()))
         self._dot(p, point)
-        lines = [row.when, row.label, f"₩{row.total:,.0f}"]
+        lines = [row.when, *filter(None, (row.label, row.count)), f"총 자산 ₩{row.total:,.0f}"]
         if row.percent is not None:
-            lines.append(f"{row.change:+,.0f}원 ({row.percent:+.2f}%)")
+            lines.append(f"{money(row.change, True)} (증거금 대비 {row.percent:+.2f}%)")
         metrics = p.fontMetrics()
         width = max(metrics.horizontalAdvance(t) for t in lines) + 20
-        height = metrics.height() * len(lines) + 14
+        height = metrics.lineSpacing() * (len(lines) + 1)
         x = point.x() + 12
         if x + width > self.width():
             x = max(point.x() - 12 - width, 0)

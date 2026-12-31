@@ -327,37 +327,38 @@ def test_mismatched_expiry_forces_confirmation(window, monkeypatch):
     assert asked and not broker.ocx.calls
 
 
-def snap(time, usd, label="거래"):
-    return Snapshot(time, "ACC", label, D(1_000_000), D(usd), D(1000))
+def snap(time, usd, label="거래", opened=0, closed=0, rate=1000):
+    return Snapshot(time, "ACC", label, D(1_000_000), D(usd), D(rate), D(opened), D(closed))
 
 
 def test_history_by_day_by_trade_and_period(tmp_path):
     history = History(tmp_path / "h.jsonl")
     for item in (snap("2026-12-01T09:00:00", 9000, "접속 (시작 자산)"),
-                 snap("2026-12-01T10:00:00", 9500),
-                 snap("2026-12-01T11:00:00", 9250),
+                 snap("2026-12-01T10:00:00", 9500, opened=4000),
+                 snap("2026-12-01T10:30:00", 9700, "접속 (입출금/외부 거래 등)"),
+                 snap("2026-12-01T11:00:00", 9450, closed=4000),
                  snap("2026-12-09T10:00:00", 10000)):
         history.add(item)
     history = History(tmp_path / "h.jsonl")  # 다시 켜도 남는다
     days = history.by_day("ACC")
-    assert [(r.when, r.label, r.total) for r in days] == [
-        ("2026-12-01", "거래 2건", 10_250_000), ("2026-12-09", "거래 1건", 11_000_000)]
-    assert days[0].percent == D("2.5")
-    assert (days[1].change, days[1].cumulative) == (750_000, 10)
+    assert [(r.when, r.count, r.total, r.margin) for r in days] == [
+        ("2026-12-01", "거래 2건", 10_450_000, 4000), ("2026-12-09", "거래 1건", 11_000_000, None)]
+    assert (days[0].change, days[0].percent) == (250, D("6.25"))  # 입금 200은 뺀다
+    assert (days[1].change, days[1].percent, days[1].cumulative) == (550, None, 10)
     trades = history.by_trade("ACC")
-    assert trades[0].change is None
-    assert [r.change for r in trades[1:]] == [500_000, -250_000, 750_000]
+    assert [r.change for r in trades] == [None, 500, 200, -250, 550]
+    assert [r.percent for r in trades] == [None, D("12.5"), None, D("-6.25"), None]
     now = app_module.datetime(2026, 12, 9, 12)
-    assert round(history.since("ACC", 7, now), 2) == D("7.32")
+    assert round(history.since("ACC", 7, now), 2) == D("5.26")
     assert history.since("ACC", 30, now) is None
     assert history.since("ACC", None, now) == 10
     assert history.by_day("OTHER") == []
 
 
-def funds(broker, usd, krw=1_000_000):
+def funds(broker, usd, krw=1_000_000, margin="3600.00"):
     broker.funds.emit("ACC", "KRW", {"deposit": D(krw), "margin": None,
                                      "maintenance": None})
-    broker.funds.emit("ACC", "USD", {"deposit": D(usd), "margin": D("3600.00"),
+    broker.funds.emit("ACC", "USD", {"deposit": D(usd), "margin": D(margin),
                                      "maintenance": D("3200.00")})
 
 
@@ -365,21 +366,62 @@ def test_kiwoom_funds_are_recorded(window):
     broker = kiwoom()
     w = window(broker)
     w.set_rate(1400)
-    funds(broker, 10000)
+    funds(broker, 10000, margin="0.00")
     assert w.fund_labels["total"].text() == "₩15,000,000"
-    assert w.fund_labels["margin"].text() == "$3,600.00"
+    assert w.fund_labels["margin"].text() == "$0.00"
     assert not w.fund_notice.text()
-    funds(broker, 10000)  # 달라진 것이 없으면 늘리지 않는다
+    funds(broker, 10000, margin="0.00")  # 달라진 것이 없으면 늘리지 않는다
     assert [s.label for s in w.history.items] == ["접속 (시작 자산)"]
 
     w.side_buttons[BUY].click()
     fill(w)
     w.show_orders()
+    funds(broker, 10000, margin="0.00")  # 아직 체결이 반영되지 않은 응답은 기록하지 않는다
+    assert len(w.history.items) == 1
     funds(broker, "9995.04")
     assert w.history.items[-1].label == "NVDA H27 본주 매수 1 / 마이크로 매도 3"
     assert len(w.history.items) == 2
     assert len(w.chart.rows) == 2 and w.chart.rows[-1].total == 14_993_056
-    assert w.history_table.item(0, 3).text() == "-6,944"
+    assert history_row(w)[1:6] == [
+        "엔비디아-3월", "본주 매수 1 / 마이크로 매도 3", "$3,600.00", "-$4.96", "-0.14%"]
+
+
+def history_row(w, row=0):
+    return [w.history_table.item(row, c).text() for c in range(w.history_table.columnCount())]
+
+
+def test_close_is_measured_against_its_own_margin_without_fx(window):
+    broker = kiwoom()
+    w = window(broker)
+    w.set_rate(1400)
+    funds(broker, 10000, margin="0.00")
+    w.side_buttons[BUY].click()
+    fill(w)
+    w.show_orders()
+    funds(broker, 10000 - 5)
+    w.set_rate(1500)  # 환율이 올라도 거래 손익이 아니다
+    w.balance.cellClicked.emit(0, 0)
+    w.on_quote("SNVDAH27", D("181.00"), D("181.02"))
+    w.price.setValue(181.01)
+    w.close_btn.click()
+    fill(w)
+    w.show_orders()
+    funds(broker, 10000 - 5, margin="0.00")  # 청산 손익이 아직 반영되지 않은 응답
+    assert len(w.history.items) == 2
+    funds(broker, 10000 - 5 + 67, margin="0.00")
+    assert history_row(w)[1:6] == [
+        "엔비디아-3월", "본주 매도 1 / 마이크로 매수 3", "$3,600.00", "+$67.00", "+1.86%"]
+    w.view.setCurrentIndex(1)
+    assert history_row(w)[1:6] == ["엔비디아-3월", "거래 2건", "$3,600.00", "+$62.00", "+1.72%"]
+
+
+def test_traded_margin_splits_partial_close():
+    from core import Leg, Position, traded_margin
+    before = Position(Leg(100, 1, D(180)), Leg(10, -3, D(180)), D(5), None, None, D(4500))
+    after = Position(Leg(100, 1, D(180)), Leg(10, -1, D(180)), D(5), None, None)
+    opened, closed = traded_margin(before, after, [("X", 2, D(181))])
+    assert opened == 0 and round(closed, 2) == D("692.31")  # 13분의 2
+    assert traded_margin(None, before, [("M", 1, D(180)), ("X", -3, D(180))])[0].quantize(D("0.01")) == 4500
 
 
 def test_missing_funds_are_not_shown_as_numbers(window):
@@ -946,6 +988,8 @@ def test_kiwoom_codes_never_reach_the_screen(window, monkeypatch):
         for text in [*shown_texts(w), *asked]:
             assert not re.search(r"[SX][A-Z][A-Z0-9]{3}|[FGHJKMNQUVXZ]\d\d|종목코드|NVDA|TSLA", text), text
 
+    w.set_rate(1400)
+    funds(broker, 10000, margin="0.00")
     check()
     assert w.book_titles[1].text() == "마이크로 엔비디아-3월"
     assert w.month.currentText() == "3월" and w.ticker_buttons["TSLA"].text() == "테슬라"
@@ -962,10 +1006,9 @@ def test_kiwoom_codes_never_reach_the_screen(window, monkeypatch):
     assert w.table.item(1, 0).text() == "엔비디아-3월" and w.table.item(1, 1).text() == "마이크로 매도"
     fill(w)
     w.show_orders()
-    w.set_rate(1400)
     funds(broker, "9995.04")
     assert w.trade_table.item(0, 1).text() == "엔비디아-3월"
-    assert w.history_table.item(0, 1).text().startswith("엔비디아-3월 본주 매수")
+    assert w.history_table.item(0, 1).text() == "엔비디아-3월"
     check()
     w.balance.cellClicked.emit(0, 0)
     check()

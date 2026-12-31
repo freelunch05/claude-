@@ -210,6 +210,23 @@ class Position:
         return abs(net) / self.margin
 
 
+def traded_margin(before, after, fills):
+    """거래에 (새로 넣은, 청산한) 증거금$. fills는 [("M"/"X", 부호 있는 수량, 체결가)]."""
+    def rate(position):
+        gross = position.main.notional + position.micro.notional if position else 0
+        return position.margin / gross if gross else Decimal(0)
+
+    opened = closed = Decimal(0)
+    for kind, signed, price in fills:
+        leg = Leg(100 if kind == "M" else 10)
+        if before:
+            leg = before.main if kind == "M" else before.micro
+        reduced = min(abs(leg.qty), abs(signed)) if leg.qty * signed < 0 else 0
+        closed += reduced * leg.shares * leg.average * rate(before)
+        opened += (abs(signed) - reduced) * leg.shares * price * rate(after)
+    return opened, closed
+
+
 def with_real_margin(positions, total, entered=None):
     """종목별 증거금을 채운다.
 
