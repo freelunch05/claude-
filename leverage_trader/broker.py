@@ -39,6 +39,7 @@ class Broker(QObject):
     connected = pyqtSignal(list)  # 계좌 목록
     disconnected = pyqtSignal(str)
     quote = pyqtSignal(str, object, object)  # 종목코드, 매수1호가, 매도1호가
+    last = pyqtSignal(str, object)  # 종목코드, 현재가(마지막 체결가)
     depth = pyqtSignal(str, list, list)  # 종목코드, 매도/매수 [(가격, 잔량)] 1호가부터
     order_changed = pyqtSignal(object)
     message = pyqtSignal(str)
@@ -88,6 +89,7 @@ class SimBroker(Broker):
         bid, ask = self.book
         for code in self.codes:
             self.quote.emit(code, bid, ask)
+            self.last.emit(code, random.choice((bid, ask)))
             self.depth.emit(code, *(
                 [(price + sign * Decimal(i) / 100, random.randint(1, 80))
                  for i in range(5)] for price, sign in ((ask, 1), (bid, -1))))
@@ -149,6 +151,7 @@ class KiwoomBroker(Broker):
         "maintenance": ("유지증거금",),
         "available": ("주문가능금액", "주문가능금", "주문가능현금"),
     }
+    FID_LAST = 10
     # 1~5호가는 번호가 이어진다: 가격 41~45 / 51~55, 잔량 61~65 / 71~75
     FID_ASK1, FID_BID1, FID_ASK_QTY1, FID_BID_QTY1 = 41, 51, 61, 71
     CHEJAN_CODE, CHEJAN_ORDER_NO, CHEJAN_QTY = 9001, 9203, 900
@@ -212,7 +215,12 @@ class KiwoomBroker(Broker):
                      for i in range(5)]
             return [level for level in found if level[0]]
 
-        if str(_real_type).strip() != "해외선물호가":
+        kind = str(_real_type).strip()
+        if kind == "해외선물시세":
+            last = price(self.FID_LAST)
+            if last:
+                self.last.emit(str(code).strip(), last)
+        if kind != "해외선물호가":
             return
         bid, ask = price(self.FID_BID1), price(self.FID_ASK1)
         if bid and ask:

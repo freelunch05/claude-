@@ -176,7 +176,7 @@ def test_micro_only_sends_one_micro_order(window):
     assert call[1][3:7] == [2, "XNVDAH27", 4, "180.02"]
     fill(w)
     assert balance(w)[0][:4] == ["NVDA H27", "매수", "-", "매수 4"]
-    assert balance(w)[0][4:] == ["5.00배", "$1,440.16", "-$2.00", "-0.14%"]
+    assert balance(w)[0][4:] == ["5.00배", "$1,440.16", "$0.00", "+0.00%"]
 
 
 def test_manual_price_keeps_two_decimals(window):
@@ -217,11 +217,13 @@ def test_balance_groups_both_legs(window):
     assert balance(w)[0][:4] == ["NVDA H27", "매수", "매수 1", "-"]
     assert balance(w)[0][4] == "5.00배" and w.warning.text()
     fill(w)
-    # 증거금 180.01 x 130 / 5, 마이크로 시세 전에는 손익을 지어내지 않는다
+    # 증거금 180.01 x 130 / 5. 사자마자는 스프레드를 손실로 잡지 않는다
     assert balance(w) == [["NVDA H27", "매수", "매수 1", "매도 3", "2.69배",
-                           "$4,680.26", "시세 대기", "-"]]
+                           "$4,680.26", "$0.00", "+0.00%"]]
     w.on_quote("XNVDAH27", D("179.99"), D("180.01"))
-    assert balance(w)[0][6:] == ["-$2.00", "-0.04%"]
+    assert balance(w)[0][6:] == ["$0.00", "+0.00%"]
+    w.on_last("SNVDAH27", D("180.00"))  # 본주 현재가만 1틱 하락
+    assert balance(w)[0][6:] == ["-$1.00", "-0.02%"]
     assert not w.warning.text()
 
     # 다른 종목으로 바꿔도 잔고는 남고, 보유 종목 시세로 계속 평가된다.
@@ -229,7 +231,9 @@ def test_balance_groups_both_legs(window):
     w.on_quote("SNVDAH27", D("189.99"), D("190.01"))
     w.on_quote("STSLAH27", D("400.00"), D("400.02"))
     w.on_quote("XNVDAH27", D("189.99"), D("190.01"))
-    assert balance(w)[0][6:] == ["+$698.00", "+14.91%"]  # 본주 +998, 마이크로 -300
+    w.on_last("SNVDAH27", D("190.01"))
+    w.on_last("XNVDAH27", D("190.01"))
+    assert balance(w)[0][6:] == ["+$700.00", "+14.96%"]  # 본주 +1000, 마이크로 -300
     w.side_buttons[SELL].click()
     fill(w)
     assert [row[:4] for row in balance(w)] == [
@@ -567,3 +571,20 @@ def test_average_uses_fill_prices(window):
     broker.send(other)
     broker.apply_chejan(other.code, "3", 3, 0, 3, "체결", "", "18000")
     assert other.average == other.price  # 단위가 다른 값은 쓰지 않는다
+
+
+def test_mark_price_stays_inside_current_book():
+    from core import mark_price
+    quote = (D("179.99"), D("180.01"))
+    assert mark_price(D("180.00"), quote) == D("180.00")
+    assert mark_price(D("175.00"), quote) == D("179.99")  # 오래된 현재가
+    assert mark_price(None, quote) == D("180.00")
+    assert mark_price(D("175.00"), None) == D("175.00")
+
+
+def test_kiwoom_last_price_signal():
+    broker, seen = kiwoom(), []
+    broker.last.connect(lambda *a: seen.append(a))
+    broker.ocx.dynamicCall = lambda name, *args: {10: "-181.25"}.get(args[-1], "")
+    broker._on_real("SNVDAH27", "해외선물시세", "")
+    assert seen == [("SNVDAH27", D("181.25"))]

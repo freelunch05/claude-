@@ -143,14 +143,21 @@ class Leg:
     def notional(self):
         return abs(self.qty) * self.shares * self.average
 
-    def profit(self, quote):
-        """지금 상대호가로 청산할 때의 손익$. 시세가 없으면 None."""
+    def profit(self, mark):
+        """현재가 기준 손익$. 스프레드와 수수료는 거래비용이라 넣지 않는다."""
         if not self.qty:
             return Decimal(0)
-        if not quote:
+        if mark is None:
             return None
-        bid, ask = quote
-        return ((bid if self.qty > 0 else ask) - self.average) * self.qty * self.shares
+        return (mark - self.average) * self.qty * self.shares
+
+
+def mark_price(last, quote):
+    """평가에 쓸 현재가. 체결이 뜸해 오래된 값이면 지금 호가 범위 안으로 맞춘다."""
+    if not quote:
+        return last
+    bid, ask = quote
+    return (bid + ask) / 2 if last is None else min(max(last, bid), ask)
 
 
 @dataclass(frozen=True)
@@ -160,8 +167,8 @@ class Position:
     main: Leg
     micro: Leg
     base_leverage: Decimal
-    main_quote: tuple | None
-    micro_quote: tuple | None
+    main_mark: Decimal | None
+    micro_mark: Decimal | None
 
     @property
     def shares(self):
@@ -178,8 +185,8 @@ class Position:
 
     @property
     def profit(self):
-        profits = (self.main.profit(self.main_quote),
-                   self.micro.profit(self.micro_quote))
+        profits = (self.main.profit(self.main_mark),
+                   self.micro.profit(self.micro_mark))
         return None if None in profits else sum(profits)
 
     @property

@@ -14,7 +14,7 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from broker import KiwoomBroker, Order, SimBroker
-from core import BUY, SELL, Leg, Plan, Position, leverage_of, opposite
+from core import BUY, SELL, Leg, Plan, Position, leverage_of, mark_price, opposite
 from chart import AssetChart
 from contracts import month_choices, month_part
 from history import History, Snapshot, Store, Trade
@@ -117,7 +117,9 @@ class Window(QWidget):
         self.broker = None
         self.ticker = ""
         self.quotes = {}  # 주문에 쓰는 시세. 종목을 바꾸거나 끊기면 비운다.
-        self.marks = {}  # 잔고 평가용 마지막 시세
+        self.marks = {}  # 잔고 평가용 마지막 호가
+        self.lasts = {}  # 잔고 평가용 현재가
+        self.seen_fills = {}  # 주문 tag -> 현재가에 반영한 체결 수량
         self.sent = []  # 이번 실행에서 보낸 모든 주문
         self.active = []
         self.picked = None  # 호가창에서 고른 매수/매도
@@ -663,6 +665,7 @@ class Window(QWidget):
         broker.connected.connect(self.on_connected)
         broker.disconnected.connect(self.on_disconnected)
         broker.quote.connect(self.on_quote)
+        broker.last.connect(self.on_last)
         broker.depth.connect(self.on_depth)
         broker.order_changed.connect(lambda _: self.show_orders())
         broker.message.connect(self.note)
@@ -775,6 +778,10 @@ class Window(QWidget):
         self.quotes[code] = self.marks[code] = (bid, ask)
         self.refresh()
 
+    def on_last(self, code, price):
+        self.lasts[code] = price
+        self.show_positions()
+
     def on_depth(self, code, asks, bids):
         for own, book in zip(self.codes(), self.books):
             if own == code and self.book_toggle.isChecked():
@@ -831,7 +838,8 @@ class Window(QWidget):
             (ticker, month): Position(
                 legs["M"], legs["X"],
                 Decimal(str(self.settings.value(f"{ticker}/base", 5))),
-                self.marks.get(codes.get("M")), self.marks.get(codes.get("X")))
+                *(mark_price(self.lasts.get(codes.get(k)),
+                             self.marks.get(codes.get(k))) for k in "MX"))
             for (ticker, month), (legs, codes) in held.items()
             if legs["M"].qty or legs["X"].qty}
 
@@ -981,6 +989,10 @@ class Window(QWidget):
             self.broker.cancel(order)
 
     def show_orders(self):
+        for o in self.active:  # 내 체결도 시장의 최근 체결이다
+            if o.filled and self.seen_fills.get(o.tag) != o.filled:
+                self.seen_fills[o.tag] = o.filled
+                self.lasts[o.code] = o.average
         self.table.setRowCount(len(self.active))
         for row, o in enumerate(self.active):
             cells = (o.code, o.side, o.qty, o.price, order_state(o))
