@@ -174,7 +174,7 @@ def test_micro_only_sends_one_micro_order(window):
     (call,) = broker.ocx.calls
     assert call[1][3:7] == [2, "XNVDAH27", 4, "180.02"]
     fill(w)
-    assert balance(w)[0][:4] == ["NVDA H27", "매수", "-", "매수 4"]
+    assert balance(w)[0][:4] == ["엔비디아-3월", "매수", "-", "매수 4"]
     assert balance(w)[0][4:] == ["5배", "약 $1,440", "$0.00", "+0.00%"]
 
 
@@ -213,11 +213,11 @@ def test_balance_groups_both_legs(window):
     w.side_buttons[BUY].click()
     assert balance(w) == []
     fill(w, w.active[0])
-    assert balance(w)[0][:4] == ["NVDA H27", "매수", "매수 1", "-"]
+    assert balance(w)[0][:4] == ["엔비디아-3월", "매수", "매수 1", "-"]
     assert balance(w)[0][4] == "5배" and w.warning.text()
     fill(w)
     # 증거금 180.01 x 130 / 5. 사자마자는 스프레드를 손실로 잡지 않는다
-    assert balance(w) == [["NVDA H27", "매수", "매수 1", "매도 3", "약 2.7배",
+    assert balance(w) == [["엔비디아-3월", "매수", "매수 1", "매도 3", "약 2.7배",
                            "약 $4,680", "$0.00", "+0.00%"]]
     w.on_quote("XNVDAH27", D("179.99"), D("180.01"))
     assert balance(w)[0][6:] == ["$0.00", "+0.00%"]
@@ -236,19 +236,19 @@ def test_balance_groups_both_legs(window):
     w.side_buttons[SELL].click()
     fill(w)
     assert [row[:4] for row in balance(w)] == [
-        ["NVDA H27", "매수", "매수 1", "매도 3"], ["TSLA H27", "매도", "매도 1", "매수 3"]]
+        ["엔비디아-3월", "매수", "매수 1", "매도 3"], ["테슬라-3월", "매도", "매도 1", "매수 3"]]
 
     # 반대 버튼으로 청산하면 잔고에서 사라진다.
     w.side_buttons[BUY].click()
     fill(w)
-    assert [row[0] for row in balance(w)] == ["NVDA H27"]
+    assert [row[0] for row in balance(w)] == ["엔비디아-3월"]
 
 
 def test_choosing_month_switches_both_codes_and_splits_balance(window):
     broker = kiwoom()
     w = window(broker)
     assert [w.month.itemText(i) for i in range(w.month.count())] == [
-        "2027년 3월 (H27)", "2027년 6월 (M27)"]
+        "3월", "6월"]
     w.side_buttons[BUY].click()
     fill(w)
 
@@ -261,7 +261,7 @@ def test_choosing_month_switches_both_codes_and_splits_balance(window):
     fill(w)
     # 다른 월물의 반대 주문은 청산이 아니다.
     assert [row[:4] for row in balance(w)] == [
-        ["NVDA H27", "매수", "매수 1", "매도 3"], ["NVDA M27", "매도", "매도 1", "매수 3"]]
+        ["엔비디아-3월", "매수", "매수 1", "매도 3"], ["엔비디아-6월", "매도", "매도 1", "매수 3"]]
 
     w.micro_code.setEditText("XNVDAH27")
     w.subscribe()
@@ -272,9 +272,9 @@ def test_month_choices():
     from contracts import month_choices
     assert month_choices(["SNVDAZ26", "SNVDAF27", "SNVDAX26"],
                          ["XNVDAX26", "XNVDAZ26"], "NVDA") == [
-        ("2026년 11월 (X26)", "SNVDAX26", "XNVDAX26"),
-        ("2026년 12월 (Z26)", "SNVDAZ26", "XNVDAZ26"),
-        ("2027년 1월 (F27) - 마이크로 없음", "SNVDAF27", "")]
+        ("X26", "", "SNVDAX26", "XNVDAX26"),
+        ("Z26", "", "SNVDAZ26", "XNVDAZ26"),
+        ("F27", " (마이크로 없음)", "SNVDAF27", "")]
 
 
 def test_order_book_from_kiwoom_and_price_click(window):
@@ -304,7 +304,7 @@ def test_balance_survives_reconnect(window):
     broker.codes_for = lambda product: CODES[product].split(";")
     w.attach(broker)
     w.on_connected(["ACC"])
-    assert balance(w)[0][:4] == ["NVDA H27", "매수", "매수 1", "매도 3"]
+    assert balance(w)[0][:4] == ["엔비디아-3월", "매수", "매수 1", "매도 3"]
 
 
 def test_micro_not_sent_when_main_fails(window):
@@ -424,7 +424,7 @@ def test_trade_history_is_kept_after_restart(window):
     assert w.trade_table.rowCount() == 0  # 두 주문이 모두 끝나야 한 건
     broker.apply_chejan(micro.code, "2", 3, 0, 3, "체결", "1.50")
     row = [w.trade_table.item(0, c).text() for c in range(1, 8)]
-    assert row == ["NVDA H27", "매수", "+1", "-3", "$180.01", "$3.00", "키움 체결값"]
+    assert row == ["엔비디아-3월", "매수", "+1", "-3", "$180.01", "$3.00", "키움 체결값"]
     assert w.fees == {"M": D("1.5"), "X": D("0.5")}
     assert w.big_cost.text() == "$8.60"  # 수수료 6.00 + 스프레드 2.60
     assert window(kiwoom()).trade_table.rowCount() == 1
@@ -681,7 +681,7 @@ def test_short_tickers_use_five_character_products():
     assert [product_code("S", t) for t in ("NVDA", "ANT", "PG", "GOOGL")] == [
         "SNVDA", "SANT0", "SPG00", "SGOOG"]
     assert month_choices(["SANT0H27"], ["XANT0H27"], "ANT") == [
-        ("2027년 3월 (H27)", "SANT0H27", "XANT0H27")]
+        ("H27", "", "SANT0H27", "XANT0H27")]
     assert split_code("SANT0H27") == ("S", "ANT", "H27")
     assert split_code("SIH27") is None and split_code("ESH27") is None  # 은, S&P
 
@@ -700,7 +700,7 @@ def test_balance_includes_positions_from_other_apps(window):
     broker.positions.emit("ACC", rows)
     assert w.balance_box.title() == "잔고"
     assert [r[:4] for r in balance(w)] == [
-        ["NVDA H27", "매수", "매수 3", "매도 3"], ["GOOGL H27", "매도", "매도 1", "-"]]
+        ["엔비디아-3월", "매수", "매수 3", "매도 3"], ["알파벳-3월", "매도", "매도 1", "-"]]
     assert any("SGOOGH27" in map(str, c) for c in broker.ocx.calls)  # 시세도 받는다
     w.side_buttons[BUY].click()  # 조회 뒤의 체결은 바로 더해진다
     fill(w)
@@ -748,11 +748,11 @@ def test_entry_margin_is_kept_per_ticker(window):
     buy("NVDA")
     total("0.00")  # 아직 반영 전이면 기다린다
     assert w.before is not None
-    assert total("4500.00") == {"NVDA H27": "$4,500.00"}
+    assert total("4500.00") == {"엔비디아-3월": "$4,500.00"}
     buy("TSLA")
-    assert total("8000.00") == {"NVDA H27": "$4,500.00", "TSLA H27": "$3,500.00"}
+    assert total("8000.00") == {"엔비디아-3월": "$4,500.00", "테슬라-3월": "$3,500.00"}
     # 증거금률이 바뀌어도 진입할 때 값은 그대로다
-    assert total("9000.00") == {"NVDA H27": "$4,500.00", "TSLA H27": "$3,500.00"}
+    assert total("9000.00") == {"엔비디아-3월": "$4,500.00", "테슬라-3월": "$3,500.00"}
 
     # 껐다 켜도 남고, 다른 곳에서 산 종목은 나머지를 갖는다
     kiwoom_again = kiwoom()
@@ -764,13 +764,13 @@ def test_entry_margin_is_kept_per_ticker(window):
         ("SAAPLH27", 1, D("180.00"))])
     kiwoom_again.funds.emit("ACC", "USD", {"deposit": D("20000.00"), "margin": D("11600.00")})
     assert {r[0]: r[5] for r in balance(w)} == {
-        "NVDA H27": "$4,500.00", "TSLA H27": "$3,500.00", "AAPL H27": "$3,600.00"}
+        "엔비디아-3월": "$4,500.00", "테슬라-3월": "$3,500.00", "애플-3월": "$3,600.00"}
     # 영웅문에서 수량을 바꾸면 저장값을 쓰지 않고 어림값으로 표시한다
     kiwoom_again.positions.emit("ACC", [
         ("SNVDAH27", 2, D("180.01")), ("STSLAH27", 1, D("180.01")),
         ("XTSLAH27", -3, D("180.01")), ("SAAPLH27", 1, D("180.00"))])
     shown = {r[0]: r[5] for r in balance(w)}
-    assert shown["TSLA H27"] == "$3,500.00" and shown["NVDA H27"].startswith("약")
+    assert shown["테슬라-3월"] == "$3,500.00" and shown["엔비디아-3월"].startswith("약")
 
 
 def test_closing_updates_entry_margin(window):
@@ -819,7 +819,7 @@ def test_click_balance_pick_price_and_close_everything(window):
     w.close_btn.click()  # 두 번 눌러도 한 번만 나간다
     assert len(w.sent) == 2 and not w.close_btn.isEnabled()
     fill(w)
-    assert [r[0] for r in balance(w)] == ["TSLA H27"]
+    assert [r[0] for r in balance(w)] == ["테슬라-3월"]
 
 
 def test_closing_selection_is_cleared(window):
@@ -915,3 +915,71 @@ def test_market_off_returns_to_limit(window):
     w.side_buttons[BUY].click()
     assert w.price.isEnabled() and not any(o.market for o in w.active)
     assert not window(kiwoom()).market.isChecked()
+
+
+def shown_texts(w):
+    from PyQt5 import QtWidgets as q
+    texts = [w.windowTitle()]
+    for x in w.findChildren(q.QWidget):
+        for name in ("text", "title", "placeholderText", "toolTip"):
+            if callable(getattr(x, name, None)):
+                texts.append(getattr(x, name)())
+        if isinstance(x, q.QComboBox):
+            texts += [x.itemText(i) for i in range(x.count())]
+        if isinstance(x, q.QTableWidget):
+            texts += [x.item(r, c).text() for r in range(x.rowCount())
+                      for c in range(x.columnCount()) if x.item(r, c)]
+            texts += [x.horizontalHeaderItem(c).text() for c in range(x.columnCount())
+                      if x.horizontalHeaderItem(c)]
+    return texts + [row.label for row in w.chart.rows]
+
+
+def test_kiwoom_codes_never_reach_the_screen(window, monkeypatch):
+    import re
+    broker = kiwoom()
+    w = window(broker)
+    asked = []
+    monkeypatch.setattr(app_module.QMessageBox, "question",
+                        lambda *a: asked.append(a[2]) or app_module.QMessageBox.Yes)
+
+    def check():
+        for text in [*shown_texts(w), *asked]:
+            assert not re.search(r"[SX][A-Z][A-Z0-9]{3}|[FGHJKMNQUVXZ]\d\d|종목코드|NVDA|TSLA", text), text
+
+    check()
+    assert w.book_titles[1].text() == "마이크로 엔비디아-3월"
+    assert w.month.currentText() == "3월" and w.ticker_buttons["TSLA"].text() == "테슬라"
+    w.confirm.setChecked(True)
+    w.market.click()
+    check()  # 마이크로 시세 없음 안내
+    w.on_quote("XNVDAH27", D("179.90"), D("180.10"))
+    check()  # 스프레드 초과 안내
+    w.on_quote("XNVDAH27", D("179.99"), D("180.01"))
+    check()
+    w.side_buttons[BUY].click()
+    check()
+    assert "본주 엔비디아-3월  매수 1계약" in asked[0]
+    assert w.table.item(1, 0).text() == "엔비디아-3월" and w.table.item(1, 1).text() == "마이크로 매도"
+    fill(w)
+    w.show_orders()
+    w.set_rate(1400)
+    funds(broker, "9995.04")
+    assert w.trade_table.item(0, 1).text() == "엔비디아-3월"
+    assert w.history_table.item(0, 1).text().startswith("엔비디아-3월 본주 매수")
+    check()
+    w.balance.cellClicked.emit(0, 0)
+    check()
+    broker.message.emit("SNVDAH27 취소 요청 실패 (코드 -300)")
+    assert "본주 엔비디아-3월 취소 요청 실패" in w.status.text()
+    check()
+
+
+def test_names():
+    from datetime import date
+    from names import contract_name, find_ticker, month_text, readable
+    assert contract_name("ANT", "H27") == "앤트로픽-3월" and contract_name("ZZZ", "M27") == "ZZZ-6월"
+    assert readable("NVDA H27 본주 매수 1") == "엔비디아-3월 본주 매수 1"  # 예전 기록
+    assert readable("SANT0H27 거부") == "본주 앤트로픽-3월 거부"
+    assert [find_ticker(x) for x in ("엔비디아", "nvda", "없는회사")] == ["NVDA", "NVDA", ""]
+    today = date(2026, 12, 31)
+    assert [month_text(p, today) for p in ("H27", "Z27", "H28", "U26")] == ["3월", "27년 12월", "28년 3월", "9월"]

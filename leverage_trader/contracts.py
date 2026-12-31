@@ -30,16 +30,8 @@ def month_order(part):
     return int(match[2]), MONTHS.index(match[1]) + 1
 
 
-def month_label(part):
-    order = month_order(part)
-    if order is None:
-        return part or "기본"
-    year = f"20{order[0]}년" if order[0] > 9 else f"'{order[0]}년"
-    return f"{year} {order[1]}월 ({part})"
-
-
 def month_choices(mains, micros, ticker):
-    """가까운 월물부터 [(표시 이름, 본주 코드, 마이크로 코드 또는 빈 값)]."""
+    """가까운 월물부터 [(월물, 설명, 본주 코드, 마이크로 코드 또는 빈 값)]."""
     main = {month_part(c, ticker): c for c in mains}
     micro = {month_part(c, ticker): c for c in micros}
     parts = sorted({*main, *micro},
@@ -47,7 +39,7 @@ def month_choices(mains, micros, ticker):
     result = []
     for part in parts:
         note = ("" if part in main and part in micro
-                else " - 마이크로 없음" if part in main else " - 본주 없음")
-        result.append((month_label(part) + note, main.get(part, ""),
+                else " (마이크로 없음)" if part in main else " (본주 없음)")
+        result.append((part, note, main.get(part, ""),
                        micro.get(part, "")))
     return result
