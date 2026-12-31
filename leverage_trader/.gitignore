@@ -2,3 +2,5 @@ __pycache__/
 .venv/
 .pytest_cache/
 settings.ini
+history.jsonl
+trades.jsonl

@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import QApplication
 
 import app as app_module
 from broker import Broker, KiwoomBroker, Order
+from history import History, Snapshot
 from core import BUY, SELL, Plan
 
 qt = QApplication.instance() or QApplication([])
@@ -102,11 +103,13 @@ CODES = {"SNVDA": "SNVDAH27;SNVDAM27", "XNVDA": "XNVDAH27",
 
 
 @pytest.fixture
-def window(tmp_path):
+def window(tmp_path, monkeypatch):
     def make(broker):
         broker.codes_for = lambda product: CODES[product].split(";")
         settings = app_module.QSettings(
             str(tmp_path / "s.ini"), app_module.QSettings.IniFormat)
+        monkeypatch.setattr(app_module, "HISTORY_FILE", tmp_path / "h.jsonl")
+        monkeypatch.setattr(app_module, "TRADES_FILE", tmp_path / "t.jsonl")
         w = app_module.Window(settings)
         w.attach(broker)
         w.on_connected(["ACC"])
@@ -265,3 +268,126 @@ def test_mismatched_expiry_forces_confirmation(window, monkeypatch):
                         lambda *a: asked.append(a) or app_module.QMessageBox.No)
     w.side_buttons[BUY].click()
     assert asked and not broker.ocx.calls
+
+
+def snap(time, usd, label="거래"):
+    return Snapshot(time, "ACC", label, D(1_000_000), D(usd), D(1000))
+
+
+def test_history_by_day_by_trade_and_period(tmp_path):
+    history = History(tmp_path / "h.jsonl")
+    for item in (snap("2026-12-01T09:00:00", 9000, "접속 (시작 자산)"),
+                 snap("2026-12-01T10:00:00", 9500),
+                 snap("2026-12-01T11:00:00", 9250),
+                 snap("2026-12-09T10:00:00", 10000)):
+        history.add(item)
+    history = History(tmp_path / "h.jsonl")  # 다시 켜도 남는다
+    days = history.by_day("ACC")
+    assert [(r.when, r.label, r.total) for r in days] == [
+        ("2026-12-01", "거래 2건", 10_250_000), ("2026-12-09", "거래 1건", 11_000_000)]
+    assert days[0].percent == D("2.5")
+    assert (days[1].change, days[1].cumulative) == (750_000, 10)
+    trades = history.by_trade("ACC")
+    assert trades[0].change is None
+    assert [r.change for r in trades[1:]] == [500_000, -250_000, 750_000]
+    now = app_module.datetime(2026, 12, 9, 12)
+    assert round(history.since("ACC", 7, now), 2) == D("7.32")
+    assert history.since("ACC", 30, now) is None
+    assert history.since("ACC", None, now) == 10
+    assert history.by_day("OTHER") == []
+
+
+def funds(broker, usd, krw=1_000_000):
+    broker.funds.emit("ACC", "KRW", {"deposit": D(krw), "margin": None,
+                                     "maintenance": None})
+    broker.funds.emit("ACC", "USD", {"deposit": D(usd), "margin": D(3600),
+                                     "maintenance": D(3200)})
+
+
+def test_kiwoom_funds_recorded_only_after_verification(window):
+    broker = kiwoom()
+    w = window(broker)
+    w.rate.setValue(1400)
+    funds(broker, 10000)
+    assert w.fund_labels["total"].text() == "₩15,000,000"
+    assert w.fund_labels["margin"].text() == "$3,600.00"
+    assert "미확인" in w.fund_notice.text()
+    assert not w.history.items
+
+    w.verified.setChecked(True)
+    funds(broker, 10000)
+    funds(broker, 10000)  # 달라진 것이 없으면 늘리지 않는다
+    assert [s.label for s in w.history.items] == ["접속 (시작 자산)"]
+
+    w.side_buttons[BUY].click()
+    fill(w)
+    w.show_orders()
+    funds(broker, "9995.04")
+    assert w.history.items[-1].label == "NVDA 본주 매수 1 / 마이크로 매도 3"
+    assert len(w.history.items) == 2
+    assert len(w.chart.rows) == 2 and w.chart.rows[-1].total == 14_993_056
+    assert w.history_table.item(0, 3).text() == "-6,944"
+
+
+def test_missing_funds_are_not_shown_as_numbers(window):
+    broker = kiwoom()
+    w = window(broker)
+    w.rate.setValue(1400)
+    w.verified.setChecked(True)
+
+    def answer(name, *args):
+        return {"통화코드": "USD", "외화예수금": "0000012345.67"}.get(args[-1], "")
+
+    broker.ocx.dynamicCall = answer
+    broker._on_tr("3002", "계좌|ACC|USD", "opw30009", "rec")
+    assert w.fund_labels["usd"].text() == "$12,345.67"
+    assert w.fund_labels["krw"].text() == "조회 안 됨"
+    assert w.fund_labels["margin"].text() == "조회 안 됨"
+    assert w.fund_labels["total"].text() == "-"
+    assert not w.history.items
+
+
+def test_practice_account_realizes_profit_and_fees():
+    from broker import SimBroker
+    sim = SimBroker()
+
+    def trade(tag, side, qty, price):
+        sim._settle(Order(tag, "A", tag, side, qty, D(price)))
+
+    trade("M", BUY, 1, "180.00")
+    trade("X", SELL, 3, "180.00")
+    trade("M", SELL, 1, "181.00")
+    trade("X", BUY, 3, "181.00")
+    assert sim.cash == 10000 + 100 - 30 - D("9.92")
+
+
+def test_trade_history_is_kept_after_restart(window):
+    broker = kiwoom()
+    w = window(broker)
+    w.side_buttons[BUY].click()
+    main, micro = w.active
+    broker.apply_chejan(main.code, "1", 1, 0, 1, "체결", "1.99")
+    assert w.trade_table.rowCount() == 0  # 두 주문이 모두 끝나야 한 건
+    broker.apply_chejan(micro.code, "2", 3, 0, 3, "체결", "2.97")
+    row = [w.trade_table.item(0, c).text() for c in range(1, 8)]
+    assert row == ["NVDA", "매수", "+1", "-3", "$180.01", "$4.96", "1.99 / 2.97"]
+    assert window(kiwoom()).trade_table.rowCount() == 1
+
+
+def test_practice_mode_end_to_end(window):
+    w = window(kiwoom())
+    w.connect_broker()
+    w.rate.setValue(1400)
+    w.request_funds()
+    assert w.fund_labels["usd"].text() == "$10,000.00"
+    w.broker.step()
+    w.price_mode.setCurrentIndex(app_module.MANUAL)
+    w.leverage_group.button(0).click()
+    w.price.setValue(float(w.broker.mid) + 1)
+    w.side_buttons[BUY].click()
+    w.broker.step()
+    w.request_funds()
+    assert w.fund_labels["usd"].text() == "$9,998.01"
+    assert w.trades.path is None and w.history.path is None
+    assert len(w.history.items) == 2
+    w.chart.grab()

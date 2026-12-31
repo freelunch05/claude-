@@ -1,20 +1,25 @@
 """미국 주식선물 빠른 주문: 종목 선택 -> 레버리지 선택 -> 매수/매도 한 번."""
 import sys
 import time
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
-from PyQt5.QtCore import QSettings, Qt
+from PyQt5.QtCore import QSettings, Qt, QTimer
 from PyQt5.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
     QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-    QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget)
+    QPushButton, QSizePolicy, QSpinBox, QTableWidget,
+    QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from broker import KiwoomBroker, Order, SimBroker
 from core import BUY, SELL, Plan, Position, leverage_of, opposite
+from chart import AssetChart
+from history import History, Snapshot, Store, Trade
 
 SETTINGS_FILE = Path(__file__).with_name("settings.ini")
+HISTORY_FILE = Path(__file__).with_name("history.jsonl")
+TRADES_FILE = Path(__file__).with_name("trades.jsonl")
 DEFAULT_TICKERS = ["NVDA", "TSLA"]
 # 본주 1계약당 마이크로 최대 수. 5개부터는 마이크로만 사는 편이 비용과 증거금이 덜 든다.
 MAX_MICRO = 4
@@ -37,7 +42,7 @@ QPushButton#buy { background: #c9323e; }
 QPushButton#sell { background: #2467d1; }
 QPushButton#buy:disabled, QPushButton#sell:disabled { background: #252b34;
                                                       color: #5d6673; }
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTableWidget {
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTableWidget {
     background: #1b1f26; border: 1px solid #39414d; border-radius: 4px;
     padding: 4px; }
 QHeaderView::section { background: #1b1f26; color: #98a1ad; border: none;
@@ -46,6 +51,10 @@ QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #98a1ad;
                        border-radius: 3px; }
 QCheckBox::indicator:checked { background: #ffb020; }
 QLabel#big { font-size: 30px; font-weight: bold; }
+QLabel#money { font-size: 17px; font-weight: bold; }
+QTabBar::tab { background: #1b1f26; padding: 7px 22px; }
+QTabBar::tab:selected { background: #39414d; font-weight: bold; }
+QTabWidget::pane { border: none; }
 QLabel#caption { color: #98a1ad; }
 QLabel#warning { color: #ffb020; font-weight: bold; }
 """
@@ -70,13 +79,14 @@ def label(name="", text=""):
     return widget
 
 
-def make_table(headers, height):
+def make_table(headers, height=None):
     table = QTableWidget(0, len(headers))
     table.setHorizontalHeaderLabels(headers)
     table.verticalHeader().hide()
     table.setEditTriggers(QTableWidget.NoEditTriggers)
     table.horizontalHeader().setStretchLastSection(True)
-    table.setFixedHeight(height)
+    if height:
+        table.setFixedHeight(height)
     return table
 
 
@@ -91,6 +101,14 @@ class Window(QWidget):
         self.marks = {}  # 잔고 평가용 마지막 시세
         self.sent = []  # 이번 실행에서 보낸 모든 주문
         self.active = []
+        self.history, self.trades = History(), Store()
+        self.funds = {}  # 통화 -> 마지막 조회값
+        self.funds_new = set()  # 이번 요청에서 응답이 온 통화
+        self.pending_labels = []  # 다음 조회 결과와 함께 기록할 거래
+        self.recorded = None  # 이미 기록 예약한 주문 묶음
+        self.funds_timer = QTimer(self)
+        self.funds_timer.setSingleShot(True)
+        self.funds_timer.timeout.connect(self.request_funds)
         self.micro_per_main = 3
         self._build()
         tickers = self.settings.value("tickers") or DEFAULT_TICKERS
@@ -136,10 +154,10 @@ class Window(QWidget):
             box.setMinimumWidth(150)
             box.activated.connect(self.subscribe)
             box.lineEdit().returnPressed.connect(self.subscribe)
-            code_grid.addWidget(QLabel(name), row, 0)
-            code_grid.addWidget(box, row, 1)
-            code_grid.addWidget(quote, row, 2)
-        code_grid.setColumnStretch(2, 1)
+            code_grid.addWidget(QLabel(name), 0, row * 3)
+            code_grid.addWidget(box, 0, row * 3 + 1)
+            code_grid.addWidget(quote, 0, row * 3 + 2)
+            code_grid.setColumnStretch(row * 3 + 2, 1)
         ticker_box = QGroupBox("1. 종목")
         ticker_layout = QVBoxLayout(ticker_box)
         ticker_layout.addLayout(ticker_line)
@@ -237,23 +255,38 @@ class Window(QWidget):
         setup.addRow("마이크로 편도 수수료($/계약)", self.micro_fee)
         setup_box = QGroupBox("설정 (자동 저장)")
         setup_box.setLayout(setup)
-        self.log = QPlainTextEdit(readOnly=True)
-        bottom = QHBoxLayout()
-        bottom.addWidget(setup_box)
-        bottom.addWidget(self.log, 1)
+        self.status = label("caption")  # 마지막 안내 한 줄
+        self.status.setWordWrap(True)
 
-        layout = QVBoxLayout(self)
-        layout.addLayout(top)
+        outer = QVBoxLayout(self)
+        outer.addLayout(top)
+        outer.addLayout(self._build_funds())
+        tabs = QTabWidget()
+        order_page = QWidget()
+        tabs.addTab(order_page, "주문")
+        tabs.addTab(self._build_trades(), "거래 내역")
+        tabs.addTab(self._build_assets(setup), "자산")
+        setup_page = QWidget()
+        setup_layout = QVBoxLayout(setup_page)
+        setup_layout.addWidget(setup_box)
+        setup_layout.addStretch()
+        tabs.addTab(setup_page, "설정")
+        outer.addWidget(tabs, 1)
+        outer.addWidget(self.status)
+        layout = QVBoxLayout(order_page)
+        layout.setContentsMargins(0, 6, 0, 0)
         for w in (ticker_box, leverage_box, figure_box):
             layout.addWidget(w)
         layout.addLayout(order_row)
         layout.addWidget(self.warning)
         layout.addWidget(balance_box)
         layout.addWidget(self.table)
-        layout.addLayout(bottom)
         self.resize(860, 900)
 
         self.price_mode.currentIndexChanged.connect(self.refresh)
+        self.account.currentIndexChanged.connect(self.on_account_changed)
+        self.show_funds()
+        self.show_history()
         for box in (self.main_qty, self.only_qty, self.price):
             box.valueChanged.connect(self.refresh)
         self.base.valueChanged.connect(self.save_base)
@@ -261,8 +294,71 @@ class Window(QWidget):
         for box in (self.main_fee, self.micro_fee):
             box.valueChanged.connect(self.save_fees)
 
+    def _build_funds(self):
+        grid = QGridLayout()
+        self.fund_labels = {}
+        titles = (("krw", "원화"), ("usd", "달러"), ("total", "총 자산"),
+                  ("margin", "묶인 증거금"), ("maintenance", "필요 유지증거금"))
+        for column, (key, title) in enumerate(titles):
+            grid.addWidget(label("caption", title), 0, column)
+            self.fund_labels[key] = label("money", "-")
+            grid.addWidget(self.fund_labels[key], 1, column)
+            grid.setColumnStretch(column, 1)
+        reload_btn = QPushButton("새로고침")
+        reload_btn.clicked.connect(self.request_funds)
+        grid.addWidget(reload_btn, 0, len(titles), 2, 1)
+        self.fund_notice = label("warning")
+        grid.addWidget(self.fund_notice, 2, 0, 1, len(titles) + 1)
+        return grid
+
+    def _build_trades(self):
+        self.trade_table = make_table(
+            ["일시", "종목", "방향", "본주", "마이크로", "주문가격",
+             "편도 수수료(계산)", "키움 통보 수수료"])
+        for column, width in enumerate((160, 70, 60, 70, 80, 90, 130)):
+            self.trade_table.setColumnWidth(column, width)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 6, 0, 0)
+        layout.addWidget(self.trade_table)
+        return page
+
+    def _build_assets(self, setup):
+        self.rate = money_box(float(self.settings.value("rate", 0)), 2, 10000, 1)
+        self.rate.valueChanged.connect(self.save_rate)
+        self.usd_unit = QComboBox()
+        self.usd_unit.addItems(["그대로", "÷100 (센트로 올 때)"])
+        self.usd_unit.setCurrentIndex(int(self.settings.value("usd_unit", 0)))
+        self.usd_unit.currentIndexChanged.connect(self.save_usd_unit)
+        self.verified = QCheckBox("위 금액이 영웅문과 같음 (체크해야 기록 시작)")
+        self.verified.setChecked(self.settings.value("verified", "0") == "1")
+        self.verified.toggled.connect(self.save_verified)
+        setup.addRow("환율(원/달러)", self.rate)
+        setup.addRow("키움 달러 금액 단위", self.usd_unit)
+        setup.addRow(self.verified)
+
+        self.period = label("money")
+        self.view = QComboBox()
+        self.view.addItems(["거래별", "날짜별"])
+        self.view.currentIndexChanged.connect(self.show_history)
+        head = QHBoxLayout()
+        head.addWidget(self.view)
+        head.addWidget(self.period, 1)
+        self.history_table = make_table(
+            ["일시", "내용", "총 자산", "증감액", "증감률", "누적"])
+        for column, width in enumerate((160, 230, 130, 110, 80)):
+            self.history_table.setColumnWidth(column, width)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 6, 0, 0)
+        layout.addLayout(head)
+        self.chart = AssetChart()
+        layout.addWidget(self.chart, 1)
+        layout.addWidget(self.history_table, 1)
+        return page
+
     def note(self, text):
-        self.log.appendPlainText(f"{time.strftime('%H:%M:%S')}  {text}")
+        self.status.setText(f"{time.strftime('%H:%M:%S')}  {text}")
 
     def save_base(self, *_):
         self.settings.setValue(f"{self.ticker}/base", self.base.value())
@@ -272,6 +368,163 @@ class Window(QWidget):
         self.settings.setValue("main_fee", self.main_fee.value())
         self.settings.setValue("micro_fee", self.micro_fee.value())
         self.refresh()
+
+    # ---------- 자산 ----------
+    @property
+    def practice(self):
+        return isinstance(self.broker, SimBroker)
+
+    def save_rate(self, *_):
+        self.settings.setValue("rate", self.rate.value())
+        self.show_funds()
+
+    def save_usd_unit(self, index):
+        self.settings.setValue("usd_unit", index)
+        self.verified.setChecked(False)  # 단위를 바꿨으면 다시 대조해야 한다.
+        self.show_funds()
+
+    def save_verified(self, checked):
+        self.settings.setValue("verified", "1" if checked else "0")
+        self.show_funds()
+        if checked:
+            self.request_funds()
+
+    def on_account_changed(self, *_):
+        self.funds.clear()
+        self.pending_labels.clear()
+        self.show_funds()
+        self.show_history()
+        self.show_trades()
+        self.request_funds()
+
+    def request_funds(self, *_):
+        account = self.account.currentText()
+        if self.broker and account:
+            self.funds_new.clear()
+            self.broker.request_funds(account)
+
+    def on_funds(self, account, currency, values):
+        if account != self.account.currentText():
+            return
+        self.funds[currency] = values
+        self.funds_new.add(currency)
+        self.show_funds()
+        if self.funds_new == {"KRW", "USD"}:
+            self.funds_new.clear()
+            self.record_assets()
+
+    def assets(self):
+        """(원화, 달러, 묶인 증거금$, 유지증거금$). 모르는 값은 None."""
+        krw, usd = self.funds.get("KRW", {}), self.funds.get("USD", {})
+        divide = 100 if self.usd_unit.currentIndex() and not self.practice else 1
+        dollars = [None if usd.get(k) is None else usd[k] / divide
+                   for k in ("deposit", "margin", "maintenance")]
+        return (krw.get("deposit"), *dollars)
+
+    def show_funds(self):
+        krw, usd, margin, maintenance = self.assets()
+        rate = dec(self.rate)
+        total = (krw + usd * rate
+                 if krw is not None and usd is not None and rate else None)
+        missing = "조회 안 됨" if self.funds else "-"
+        texts = {
+            "krw": missing if krw is None else f"₩{krw:,.0f}",
+            "usd": missing if usd is None else f"${usd:,.2f}",
+            "margin": missing if margin is None else f"${margin:,.2f}",
+            "maintenance":
+                missing if maintenance is None else f"${maintenance:,.2f}",
+            "total": "-" if total is None else f"₩{total:,.0f}",
+        }
+        for key, text in texts.items():
+            self.fund_labels[key].setText(text)
+        notices = []
+        if self.funds and not rate:
+            notices.append("설정에서 환율을 입력해야 총 자산이 계산됩니다.")
+        if self.funds and not self.practice and not self.verified.isChecked():
+            notices.append("키움 금액은 미확인입니다. 영웅문과 대조한 뒤 설정에서 체크하세요.")
+        self.fund_notice.setText(" ".join(notices))
+        self.fund_notice.setVisible(bool(notices))
+
+    def record_assets(self):
+        """거래가 있었으면 그 거래로, 없었는데 금액이 달라졌으면 '접속'으로 기록한다."""
+        krw, usd, *_ = self.assets()
+        rate, account = dec(self.rate), self.account.currentText()
+        if (krw is None or usd is None or not rate
+                or not (self.practice or self.verified.isChecked())):
+            return
+        past = self.history.of(account)
+        if self.pending_labels:
+            text = ", ".join(self.pending_labels)
+        elif not past:
+            text = "접속 (시작 자산)"
+        elif (past[-1].krw, past[-1].usd) != (krw, usd):
+            text = "접속 (입출금/외부 거래 등)"
+        else:
+            return
+        self.pending_labels.clear()
+        self.history.add(Snapshot(
+            datetime.now().isoformat(timespec="seconds"), account, text,
+            krw, usd, rate))
+        self.show_history()
+
+    def queue_trade_record(self):
+        """주문 묶음이 끝나면 잠시 뒤 계좌를 다시 조회해 한 건으로 기록한다."""
+        if self.recorded is self.active or self.has_open_orders():
+            return
+        filled = [o for o in self.active if o.filled]
+        if filled:
+            self.recorded = self.active
+            self.add_trade(filled)
+            legs = " / ".join(
+                f"{'본주' if o.tag[0] == 'M' else '마이크로'} {o.side} {o.filled}"
+                for o in filled)
+            self.pending_labels.append(f"{filled[0].ticker} {legs}")
+            self.funds_timer.start(1500)
+
+    def add_trade(self, filled):
+        counts, fee = {"M": 0, "X": 0}, Decimal(0)
+        for order in filled:
+            kind = order.tag[0]
+            counts[kind] += order.filled * (1 if order.side == BUY else -1)
+            fee += order.filled * dec(self.main_fee if kind == "M" else self.micro_fee)
+        self.trades.add(Trade(
+            datetime.now().isoformat(timespec="seconds"), filled[0].account,
+            filled[0].ticker, counts["M"], counts["X"], filled[0].price, fee,
+            " / ".join(o.kiwoom_fee for o in filled if o.kiwoom_fee)))
+        self.show_trades()
+
+    def show_trades(self):
+        trades = self.trades.of(self.account.currentText())
+        self.trade_table.setRowCount(len(trades))
+        for i, t in enumerate(reversed(trades)):  # 최신이 위
+            cells = (t.time.replace("T", " "), t.ticker,
+                     BUY if t.main * 10 + t.micro > 0 else SELL,
+                     f"{t.main:+d}" if t.main else "-",
+                     f"{t.micro:+d}" if t.micro else "-",
+                     f"${t.price}", f"${t.fee:.2f}", t.kiwoom_fee or "-")
+            for column, value in enumerate(cells):
+                self.trade_table.setItem(i, column, QTableWidgetItem(value))
+
+    def show_history(self, *_):
+        account = self.account.currentText()
+        rows = (self.history.by_day if self.view.currentIndex()
+                else self.history.by_trade)(account)
+        self.chart.set_rows(rows)
+        self.history_table.setRowCount(len(rows))
+
+        def signed(value, form, unit=""):
+            return "-" if value is None else f"{value:{form}}{unit}"
+
+        for i, row in enumerate(reversed(rows)):  # 최신이 위
+            cells = (row.when, row.label, f"₩{row.total:,.0f}",
+                     signed(row.change, "+,.0f"), signed(row.percent, "+.2f", "%"),
+                     signed(row.cumulative, "+.2f", "%"))
+            for column, value in enumerate(cells):
+                self.history_table.setItem(i, column, QTableWidgetItem(value))
+        periods = (("1일", 1), ("1주", 7), ("1개월", 30), ("전체", None))
+        self.period.setText("    ".join(
+            f"{name} {signed(self.history.since(account, days), '+.2f', '%')}"
+            for name, days in periods))
 
     # ---------- 접속 ----------
     def connect_broker(self):
@@ -292,12 +545,18 @@ class Window(QWidget):
         broker.quote.connect(self.on_quote)
         broker.order_changed.connect(lambda _: self.show_orders())
         broker.message.connect(self.note)
+        broker.funds.connect(self.on_funds)
+        self.history = History(None if self.practice else HISTORY_FILE)
+        self.trades = Store(None if self.practice else TRADES_FILE)
 
     def on_connected(self, accounts):
+        self.account.blockSignals(True)
         self.account.clear()
         self.account.addItems(accounts)
+        self.account.blockSignals(False)
         self.note("접속됨" if accounts else "접속됐지만 계좌 목록이 비어 있습니다.")
         self.select_ticker(self.ticker)
+        self.on_account_changed()
 
     def on_disconnected(self, reason):
         self.note(reason)
@@ -544,9 +803,6 @@ class Window(QWidget):
                 for rest in orders[i + 1:]:
                     rest.status, rest.done = "보내지 않음", True
                 break
-        for order in orders:
-            self.note(f"{order.code} {order.side} {order.qty} @ {order.price} "
-                      f"{order.status}")
         self.show_orders()
 
     def ask(self, orders, cautions):
@@ -573,6 +829,7 @@ class Window(QWidget):
         ratios = {Decimal(o.filled) / o.qty for o in self.active}
         self.warning.setText(
             "한쪽만 체결되어 레버리지가 계획과 다릅니다." if len(ratios) > 1 else "")
+        self.queue_trade_record()
         self.refresh()
 
     def closeEvent(self, event):

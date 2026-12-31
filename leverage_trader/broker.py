@@ -21,6 +21,7 @@ class Order:
     filled: int = 0
     status: str = "전송"
     done: bool = False
+    kiwoom_fee: str = ""
     cancel_requested: bool = False
 
 
@@ -30,6 +31,8 @@ class Broker(QObject):
     quote = pyqtSignal(str, object, object)  # 종목코드, 매수1호가, 매도1호가
     order_changed = pyqtSignal(object)
     message = pyqtSignal(str)
+    # 계좌, 통화(KRW/USD), {"deposit", "margin", "maintenance"} (못 찾은 값은 None)
+    funds = pyqtSignal(str, str, dict)
 
     def __init__(self):
         super().__init__()
@@ -43,6 +46,8 @@ class SimBroker(Broker):
         super().__init__()
         self.mid = Decimal("180.00")
         self.codes = []
+        self.cash = Decimal(10000)
+        self.held = {}  # 종목코드 -> [순계약, 평균단가, 1달러당 주식 수]
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.step)
 
@@ -73,7 +78,34 @@ class SimBroker(Broker):
                 continue
             if order.price >= ask if order.side == BUY else order.price <= bid:
                 order.filled, order.status, order.done = order.qty, "체결", True
+                self._settle(order)
                 self.order_changed.emit(order)
+
+    def _settle(self, order):
+        """연습 계좌의 실현손익과 수수료를 달러 예수금에 반영한다."""
+        shares, fee = (100, "1.99") if order.tag[0] == "M" else (10, "0.99")
+        self.cash -= Decimal(fee) * order.qty
+        qty, average, _ = self.held.get(order.code, (0, Decimal(0), shares))
+        signed = order.qty if order.side == BUY else -order.qty
+        closing = min(abs(qty), abs(signed)) if qty * signed < 0 else 0
+        if closing:
+            direction = 1 if qty > 0 else -1
+            self.cash += (order.price - average) * closing * shares * direction
+        new = qty + signed
+        if not closing:
+            average = (average * abs(qty) + order.price * abs(signed)) / abs(new)
+        elif abs(signed) > abs(qty):
+            average = order.price
+        self.held[order.code] = (new, average, shares)
+
+    def request_funds(self, account):
+        gross = sum(abs(q) * price * shares for q, price, shares in self.held.values()) + Decimal(0)
+        zero = Decimal(0)
+        self.funds.emit(account, "KRW", {
+            "deposit": Decimal(10_000_000), "margin": zero, "maintenance": zero})
+        self.funds.emit(account, "USD", {  # 5배, 유지증거금 90%로 가정한 연습값
+            "deposit": self.cash, "margin": gross / 5,
+            "maintenance": gross / 5 * Decimal("0.9")})
 
     def send(self, order):
         order.order_no, order.status = str(len(self.orders) + 1), "접수"
@@ -98,9 +130,17 @@ class KiwoomBroker(Broker):
     CANCEL = {"매도": 3, "매수": 4}
     LIMIT = "2"
     QUOTE_TR = "opt10001"  # 종목정보조회. 조회한 종목은 실시간 시세가 이어서 들어온다.
+    FUNDS_TR = "opw30009"  # 예수금및증거금현황조회
+    # 출력 항목 이름은 확인되지 않은 후보다. 없는 이름이면 빈 값이 와서 None이 된다.
+    FUNDS_FIELDS = {
+        "deposit": ("외화예수금", "예수금", "예수금액"),
+        "margin": ("위탁증거금", "주문증거금", "증거금"),
+        "maintenance": ("유지증거금",),
+    }
     FID_ASK1, FID_BID1 = 41, 51
     CHEJAN_CODE, CHEJAN_ORDER_NO, CHEJAN_QTY = 9001, 9203, 900
     CHEJAN_REMAIN, CHEJAN_FILL_QTY, CHEJAN_STATUS = 902, 911, 913
+    CHEJAN_FEE = 935  # 체결수수료로 알려진 번호. 단위와 누적 여부는 미확인
 
     def __init__(self):
         super().__init__()
@@ -192,7 +232,41 @@ class KiwoomBroker(Broker):
         self.order_changed.emit(order)
         return result
 
+    def request_funds(self, account):
+        for i, currency in enumerate(("KRW", "USD")):
+            for name, value in (("계좌번호", account), ("비밀번호", ""),
+                                ("비밀번호입력매체", "00"), ("통화코드", currency)):
+                self.ocx.dynamicCall("SetInputValue(QString, QString)", name, value)
+            result = self.ocx.dynamicCall(
+                "CommRqData(QString, QString, QString, QString)",
+                f"계좌|{account}|{currency}", self.FUNDS_TR, "", str(3001 + i))
+            if result:
+                self.message.emit(f"{currency} 계좌 조회 실패 (코드 {result})")
+
+    def _receive_funds(self, account, currency, tr_code, record):
+        def text(row, name):
+            return str(self.ocx.dynamicCall(
+                "GetCommData(QString, QString, int, QString)",
+                tr_code, record, row, name) or "").strip()
+
+        # 통화별로 여러 줄이 오는 경우 요청한 통화의 줄을 고른다.
+        row = next((r for r in range(10) if text(r, "통화코드") == currency), None)
+        if row is None:
+            if text(0, "통화코드"):
+                self.message.emit(f"계좌 조회 응답에 {currency} 줄이 없습니다.")
+                return
+            row = 0
+        values = {}
+        for key, names in self.FUNDS_FIELDS.items():
+            found = (_decimal(text(row, name)) for name in names)
+            values[key] = next((v for v in found if v is not None), None)
+        self.funds.emit(account, currency, values)
+
     def _on_tr(self, _screen, rq_name, tr_code, record, *_):
+        if str(rq_name).startswith("계좌|"):
+            _, account, currency = str(rq_name).split("|")
+            self._receive_funds(account, currency, tr_code, record)
+            return
         order = self.orders.get(str(rq_name))
         if order is None or order.order_no:
             return
@@ -214,14 +288,17 @@ class KiwoomBroker(Broker):
         self.apply_chejan(
             text(self.CHEJAN_CODE), text(self.CHEJAN_ORDER_NO),
             _int(text(self.CHEJAN_QTY)), _int(text(self.CHEJAN_REMAIN)),
-            _int(text(self.CHEJAN_FILL_QTY)), text(self.CHEJAN_STATUS))
+            _int(text(self.CHEJAN_FILL_QTY)), text(self.CHEJAN_STATUS),
+            text(self.CHEJAN_FEE))
 
-    def apply_chejan(self, code, number, qty, remain, fill_qty, status):
+    def apply_chejan(self, code, number, qty, remain, fill_qty, status, fee=""):
         order = self._match(code, number, qty)
         self.known_order_nos.add(number)
         if order is None:
             return
         order.order_no = order.order_no or number
+        if fee.strip("0."):
+            order.kiwoom_fee = fee
         if fill_qty and remain is not None and not order.cancel_requested:
             order.filled = max(order.filled, order.qty - remain)
         # 취소 후에도 미체결이 0이 되므로, 취소 요청 뒤에는 체결로 단정하지 않는다.
@@ -245,12 +322,22 @@ class KiwoomBroker(Broker):
                 return order
         return None
 
-    def _on_msg(self, _screen, _rq, _tr, text):
-        self.message.emit(str(text))
+    def _on_msg(self, _screen, rq_name, _tr, text):
+        # 조회 성공 안내가 주문 거부 같은 중요한 메시지를 덮지 않게 한다.
+        text = str(text)
+        if str(rq_name) in self.orders or not ("완료" in text or "정상" in text):
+            self.message.emit(text)
 
 
 def _same_number(a, b):
     return a.lstrip("0") == b.lstrip("0")
+
+
+def _decimal(text):
+    try:
+        return Decimal(text.replace(",", ""))
+    except InvalidOperation:
+        return None
 
 
 def _int(text):
