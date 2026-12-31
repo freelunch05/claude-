@@ -18,7 +18,7 @@ from PyQt5.QtWidgets import (
 from broker import KiwoomBroker, Order, SimBroker
 from core import BUY, SELL, Leg, Plan, Position, leverage_of, mark_price, opposite, with_real_margin
 from chart import AssetChart
-from contracts import month_choices, month_part
+from contracts import month_choices, month_part, product_code, split_code
 from history import History, Snapshot, Store, Trade
 from margins import CME_MARGIN, whole_leverage
 from orderbook import OrderBook
@@ -156,6 +156,12 @@ class Window(QWidget):
         self.rate_timer = QTimer(self)
         self.rate_timer.timeout.connect(self.load_rate)
         self.rate_timer.start(3_600_000)
+        self.held = None  # 키움이 알려준 잔고. 아직 못 받았으면 None
+        self.counted = {}  # 주문 tag -> 위 잔고에 이미 들어간 체결 수량
+        self.held_codes = []  # 잔고에 있는 종목코드
+        self.positions_timer = QTimer(self)
+        self.positions_timer.setSingleShot(True)
+        self.positions_timer.timeout.connect(self.request_positions)
         self.funds_timer = QTimer(self)
         self.funds_timer.setSingleShot(True)
         self.funds_timer.timeout.connect(self.request_funds)
@@ -307,8 +313,8 @@ class Window(QWidget):
         self.balance = make_table(
             ["종목", "방향", "본주", "마이크로", "레버리지", "증거금",
              "손익", "손익률"])
-        balance_box = QGroupBox("잔고 (이 프로그램에서 체결된 주문만)")
-        QVBoxLayout(balance_box).addWidget(self.balance)
+        self.balance_box = QGroupBox("잔고")
+        QVBoxLayout(self.balance_box).addWidget(self.balance)
         self.table = make_table(["종목", "방향", "수량", "가격", "상태", ""])
         for table in (self.balance, self.table):
             table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -342,7 +348,7 @@ class Window(QWidget):
         controls.addLayout(order_row)
         controls.addWidget(self.warning)
         controls.addStretch()
-        tables.addWidget(balance_box, 1)
+        tables.addWidget(self.balance_box, 1)
         tables.addWidget(orders_box, 1)
         self.body.addLayout(controls)
         self.body.addLayout(tables, 1)
@@ -558,6 +564,7 @@ class Window(QWidget):
 
     def on_account_changed(self, *_):
         self.funds.clear()
+        self.held, self.counted = None, {}
         self.pending_labels.clear()
         self.show_funds()
         self.show_history()
@@ -569,6 +576,28 @@ class Window(QWidget):
         if self.broker and account:
             self.funds_new.clear()
             self.broker.request_funds(account)
+            self.positions_timer.start(400)
+
+    def request_positions(self):
+        if self.broker and self.account.currentText():
+            self.broker.request_positions(self.account.currentText())
+
+    def on_positions(self, account, held):
+        """키움 계좌의 실제 잔고. 영웅문에서 산 것과 이전에 산 것도 들어 있다."""
+        if account != self.account.currentText():
+            return
+        # 빈 응답은 항목을 못 읽은 것일 수도 있어, 한 번이라도 읽힌 뒤에만 믿는다.
+        if not held and self.held is None:
+            return
+        self.held = held
+        self.counted = {o.tag: o.filled for o in self.sent if o.account == account}
+        before = set(self.held_codes)
+        self.positions()
+        if set(self.held_codes) - before:
+            self.watch()
+        self.detect_usd_unit()
+        self.show_funds()
+        self.show_positions()
 
     def on_funds(self, account, currency, values):
         if account != self.account.currentText():
@@ -740,6 +769,8 @@ class Window(QWidget):
         broker.order_changed.connect(lambda _: self.show_orders())
         broker.message.connect(self.note)
         broker.funds.connect(self.on_funds)
+        broker.positions.connect(self.on_positions)
+        broker.account_changed.connect(lambda: self.positions_timer.start(1500))
         self.history = History(None if self.practice else HISTORY_FILE)
         self.trades = Store(None if self.practice else TRADES_FILE)
 
@@ -792,7 +823,7 @@ class Window(QWidget):
         self.base.blockSignals(False)
         found = {}
         for prefix, box in (("S", self.main_code), ("X", self.micro_code)):
-            found[prefix] = self.broker.codes_for(prefix + ticker) if self.broker else []
+            found[prefix] = self.codes_for(prefix, ticker)
             box.clear()
             box.addItems(found[prefix])
             if self.broker and not found[prefix]:
@@ -809,6 +840,12 @@ class Window(QWidget):
             self.month.setCurrentIndex(best)
             self.set_codes(*choices[best][1:])
         self.subscribe()
+
+    def codes_for(self, prefix, ticker):
+        if not self.broker:
+            return []
+        return (self.broker.codes_for(product_code(prefix, ticker))
+                or self.broker.codes_for(prefix + ticker))
 
     def on_month(self, index):
         self.set_codes(*self.month.itemData(index))
@@ -837,12 +874,14 @@ class Window(QWidget):
         if self.broker and any(codes):
             for prefix, code in zip("SX", codes):
                 self.settings.setValue(f"{self.ticker}/{prefix}", code)
-            # 다른 종목을 보고 있어도 보유 종목의 익스포저가 계속 갱신되게 한다.
-            held = self.positions()
-            held_codes = [o.code for o in self.sent if (o.ticker, o.month) in held]
-            wanted = dict.fromkeys(c for c in (*codes, *held_codes) if c)
-            self.broker.subscribe(list(wanted))
+            self.watch()
         self.refresh()
+
+    def watch(self):
+        """보고 있는 종목과 보유 종목의 시세를 함께 받는다."""
+        self.positions()
+        wanted = dict.fromkeys(c for c in (*self.codes(), *self.held_codes) if c)
+        self.broker.subscribe(list(wanted))
 
     def on_quote(self, code, bid, ask):
         self.quotes[code] = self.marks[code] = (bid, ask)
@@ -893,17 +932,32 @@ class Window(QWidget):
             self.fees["X"], bid, ask)
 
     def positions(self):
-        """현재 계좌에서 이 프로그램으로 체결된 잔고를 종목과 월물별로 묶는다."""
+        """현재 계좌의 잔고를 종목과 월물별로 묶는다.
+
+        키움 잔고가 있으면 그것에 그 뒤의 체결만 더하고, 없으면 이 프로그램의 체결로 만든다.
+        """
         account, held = self.account.currentText(), {}
-        for order in self.sent:
-            if order.account != account or not order.filled:
-                continue
-            signed = order.filled * (1 if order.side == BUY else -1)
+
+        def add(key, kind, code, signed, price):
             legs, codes = held.setdefault(
-                (order.ticker, order.month), ({"M": Leg(100), "X": Leg(10)}, {}))
-            kind = order.tag[0]
-            legs[kind], _ = legs[kind].fill(signed, order.average)
-            codes[kind] = order.code
+                key, ({"M": Leg(100), "X": Leg(10)}, {}))
+            legs[kind], _ = legs[kind].fill(signed, price)
+            codes[kind] = code
+
+        names = {product_code("S", t): t for t in self.ticker_buttons}
+        for code, signed, price in self.held or ():
+            parts = split_code(code)
+            if parts:  # 주식선물이 아닌 상품은 레버리지를 묶어 계산할 수 없어 뺀다
+                prefix, ticker, month = parts
+                ticker = names.get(product_code("S", ticker), ticker)
+                add((ticker, month), "M" if prefix == "S" else "X", code, signed, price)
+        for order in self.sent:
+            filled = order.filled - self.counted.get(order.tag, 0)
+            if order.account == account and filled > 0:
+                add((order.ticker, order.month), order.tag[0], order.code,
+                    filled * (1 if order.side == BUY else -1), order.average)
+        self.held_codes = [code for legs, codes in held.values()
+                           for kind, code in codes.items() if legs[kind].qty]
         positions = {
             (ticker, month): Position(
                 legs["M"], legs["X"],
@@ -919,6 +973,9 @@ class Window(QWidget):
             return f"{BUY if qty > 0 else SELL} {abs(qty)}" if qty else "-"
 
         positions = self.positions()
+        partial = positions and self.held is None and not self.practice
+        self.balance_box.setTitle(
+            "잔고 (키움 잔고를 못 받아 이 프로그램 주문만 표시)" if partial else "잔고")
         self.balance.setRowCount(len(positions))
         for row, ((ticker, month), p) in enumerate(positions.items()):
             profit, percent = p.profit, p.profit_percent

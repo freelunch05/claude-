@@ -45,10 +45,16 @@ class Broker(QObject):
     message = pyqtSignal(str)
     # 계좌, 통화(KRW/USD), {"deposit", "margin", "maintenance", "available"} (못 찾은 값은 None)
     funds = pyqtSignal(str, str, dict)
+    # 계좌, [(종목코드, 매수 + / 매도 - 수량, 평균가)]
+    positions = pyqtSignal(str, list)
+    account_changed = pyqtSignal()  # 다른 곳에서 낸 주문을 포함해 체결이나 잔고가 바뀜
 
     def __init__(self):
         super().__init__()
         self.orders = {}
+
+    def request_positions(self, account):
+        """계좌의 실제 잔고를 요청한다. 연습 모드에는 다른 잔고가 없다."""
 
 
 class SimBroker(Broker):
@@ -150,6 +156,14 @@ class KiwoomBroker(Broker):
         "margin": ("위탁증거금", "주문증거금", "증거금"),
         "maintenance": ("유지증거금",),
         "available": ("주문가능금액", "주문가능금", "주문가능현금"),
+    }
+    POSITIONS_TR = "opw30003"  # 미결제잔고내역조회. 항목 이름은 역시 미확인 후보
+    POSITION_FIELDS = {
+        "code": ("종목코드",),
+        "side": ("매도수구분", "매매구분", "구분"),
+        "qty": ("수량", "잔고수량", "미결제수량", "보유수량", "청산가능수량"),
+        "average": ("평균단가", "평균가", "평균가격", "약정단가", "약정가", "매입단가",
+                    "체결평균가", "체결가격"),
     }
     FID_LAST = 10
     # 1~5호가는 번호가 이어진다: 가격 41~45 / 51~55, 잔량 61~65 / 71~75
@@ -270,6 +284,48 @@ class KiwoomBroker(Broker):
             if result:
                 self.message.emit(f"{currency} 계좌 조회 실패 (코드 {result})")
 
+    def request_positions(self, account):
+        for name, value in (("계좌번호", account), ("비밀번호", ""),
+                            ("비밀번호입력매체", "00"), ("통화코드", "USD")):
+            self.ocx.dynamicCall("SetInputValue(QString, QString)", name, value)
+        result = self.ocx.dynamicCall(
+            "CommRqData(QString, QString, QString, QString)",
+            f"잔고|{account}", self.POSITIONS_TR, "", "3003")
+        if result:
+            self.message.emit(f"잔고 조회 실패 (코드 {result})")
+
+    def _receive_positions(self, account, tr_code, record):
+        def text(row, key):
+            found = (str(self.ocx.dynamicCall(
+                "GetCommData(QString, QString, int, QString)",
+                tr_code, record, row, name) or "").strip()
+                for name in self.POSITION_FIELDS[key])
+            return next((t for t in found if t), "")
+
+        held = []
+        for row in range(100):
+            code = text(row, "code")
+            if not code:
+                break
+            qty = _decimal(text(row, "qty"))
+            average = _decimal(text(row, "average"))
+            side = text(row, "side")
+            sign = (-1 if "매도" in side or side == "1" or (qty and qty < 0)
+                    else 1 if "매수" in side or side == "2" else 0)
+            if qty == 0:
+                continue
+            if not (qty and average and sign):  # 반쪽 정보로 잔고를 보여주지 않는다
+                self.message.emit("키움 잔고 형식을 읽지 못했습니다. "
+                                  "이 프로그램에서 낸 주문만 표시합니다.")
+                return
+            held.append((code, sign * abs(int(qty)), abs(average)))
+        if not held and _int(str(self.ocx.dynamicCall(
+                "GetRepeatCnt(QString, QString)", tr_code, record) or "")):
+            self.message.emit("키움 잔고 항목을 찾지 못했습니다. "
+                              "이 프로그램에서 낸 주문만 표시합니다.")
+            return
+        self.positions.emit(account, held)
+
     def _receive_funds(self, account, currency, tr_code, record):
         def text(row, name):
             return str(self.ocx.dynamicCall(
@@ -294,6 +350,9 @@ class KiwoomBroker(Broker):
             _, account, currency = str(rq_name).split("|")
             self._receive_funds(account, currency, tr_code, record)
             return
+        if str(rq_name).startswith("잔고|"):
+            self._receive_positions(str(rq_name).split("|")[1], tr_code, record)
+            return
         order = self.orders.get(str(rq_name))
         if order is None or order.order_no:
             return
@@ -306,6 +365,7 @@ class KiwoomBroker(Broker):
             self.order_changed.emit(order)
 
     def _on_chejan(self, gubun, _count, _fids):
+        self.account_changed.emit()
         if str(gubun).strip() != "0":  # 0: 주문체결, 1: 잔고
             return
 

@@ -4,8 +4,21 @@ import re
 MONTHS = "FGHJKMNQUVXZ"  # 1월~12월
 
 
+def product_code(prefix, ticker):
+    """품목코드는 5자리다. NVDA -> SNVDA, ANT -> SANT0, PG -> SPG00, GOOGL -> SGOOG."""
+    return prefix + ticker.ljust(4, "0")[:4]
+
+
+def split_code(code):
+    """SANT0H27 -> ("S", "ANT", "H27"). 미국 주식선물 코드가 아니면 None."""
+    match = re.fullmatch(rf"([SX])([A-Z][A-Z0-9]{{3}})([{MONTHS}]\d{{1,2}})", code)
+    return (match[1], match[2].rstrip("0"), match[3]) if match else None
+
+
 def month_part(code, ticker):
     """SNVDAH27 -> H27. 앞 글자(S/X)와 티커를 뗀 나머지."""
+    if code[:5] == product_code(code[:1], ticker):
+        return code[5:]
     return code[1 + len(ticker):] if code[1:].startswith(ticker) else code[1:]
 
 

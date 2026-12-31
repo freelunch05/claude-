@@ -15,6 +15,7 @@ from broker import Broker, KiwoomBroker, Order
 from history import History, Snapshot
 from margins import whole_leverage
 import rates
+from contracts import month_choices, product_code, split_code
 from core import BUY, SELL, Plan
 
 qt = QApplication.instance() or QApplication([])
@@ -674,3 +675,55 @@ def test_text_grows_with_window(window):
     large, side_by_side = fit(3840, 2060)
     assert large > 2 * small and stacked != side_by_side
     assert fit(1200, 1060) == (small, stacked)  # 다시 줄여도 돌아온다
+
+
+def test_short_tickers_use_five_character_products():
+    assert [product_code("S", t) for t in ("NVDA", "ANT", "PG", "GOOGL")] == [
+        "SNVDA", "SANT0", "SPG00", "SGOOG"]
+    assert month_choices(["SANT0H27"], ["XANT0H27"], "ANT") == [
+        ("2027년 3월 (H27)", "SANT0H27", "XANT0H27")]
+    assert split_code("SANT0H27") == ("S", "ANT", "H27")
+    assert split_code("SIH27") is None and split_code("ESH27") is None  # 은, S&P
+
+
+def test_balance_includes_positions_from_other_apps(window):
+    broker = kiwoom()
+    w = window(broker)
+    w.add_ticker("GOOGL")
+    broker.positions.emit("ACC", [])  # 읽힌 적 없는 빈 응답은 근거가 되지 않는다
+    assert w.held is None
+    w.side_buttons[BUY].click()
+    fill(w)
+    assert "이 프로그램 주문만" in w.balance_box.title()
+    rows = [("SNVDAH27", 3, D("170.00")), ("XNVDAH27", -3, D("180.01")),
+            ("SGOOGH27", -1, D("285.00")), ("ESH27", 1, D("7000"))]
+    broker.positions.emit("ACC", rows)
+    assert w.balance_box.title() == "잔고"
+    assert [r[:4] for r in balance(w)] == [
+        ["NVDA H27", "매수", "매수 3", "매도 3"], ["GOOGL H27", "매도", "매도 1", "-"]]
+    assert any("SGOOGH27" in map(str, c) for c in broker.ocx.calls)  # 시세도 받는다
+    w.side_buttons[BUY].click()  # 조회 뒤의 체결은 바로 더해진다
+    fill(w)
+    assert balance(w)[0][2:4] == ["매수 4", "매도 6"]
+    broker.positions.emit("ACC", [])  # 영웅문에서 모두 청산
+    assert balance(w) == []
+
+
+def test_kiwoom_position_answer_is_parsed():
+    broker, got, notes = kiwoom(), [], []
+    broker.positions.connect(lambda *a: got.append(a))
+    broker.message.connect(notes.append)
+    rows = [{"종목코드": "SNVDAH27", "매도수구분": "2", "수량": "0001", "평균단가": "180.01"},
+            {"종목코드": "XNVDAH27", "매도수구분": "매도", "수량": "3", "평균단가": "180.02"}]
+
+    def answer(name, *args):
+        if name.startswith("GetCommData"):
+            return rows[args[2]].get(args[3], "") if args[2] < len(rows) else ""
+        return len(rows)
+
+    broker.ocx.dynamicCall = answer
+    broker._on_tr("3003", "잔고|ACC", "opw30003", "rec")
+    assert got == [("ACC", [("SNVDAH27", 1, D("180.01")), ("XNVDAH27", -3, D("180.02"))])]
+    del rows[0]["평균단가"]
+    broker._on_tr("3003", "잔고|ACC", "opw30003", "rec")
+    assert len(got) == 1 and notes  # 못 읽으면 틀린 잔고 대신 안내
