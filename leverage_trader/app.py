@@ -1,14 +1,15 @@
 """미국 주식선물 빠른 주문: 종목 선택 -> 레버리지 선택 -> 매수/매도 한 번."""
 import sys
+import threading
 import time
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
-from PyQt5.QtCore import QSettings, Qt, QTimer
+from PyQt5.QtCore import QSettings, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
     QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QPushButton, QSizePolicy, QSpinBox, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
@@ -20,6 +21,7 @@ from contracts import month_choices, month_part
 from history import History, Snapshot, Store, Trade
 from margins import CME_MARGIN, whole_leverage
 from orderbook import OrderBook
+from rates import fetch_rate
 
 SETTINGS_FILE = Path(__file__).with_name("settings.ini")
 HISTORY_FILE = Path(__file__).with_name("history.jsonl")
@@ -116,6 +118,8 @@ def make_table(headers, height=None):
 
 
 class Window(QWidget):
+    rate_found = pyqtSignal(object, str, str)
+
     def __init__(self, settings=None):
         super().__init__()
         self.setWindowTitle("미국 주식선물 빠른 주문")
@@ -135,6 +139,15 @@ class Window(QWidget):
         self.funds_new = set()  # 이번 요청에서 응답이 온 통화
         self.pending_labels = []  # 다음 조회 결과와 함께 기록할 거래
         self.recorded = None  # 이미 기록 예약한 주문 묶음
+        # 편도 수수료($/계약). 체결 통보에 키움 값이 오면 그 값으로 바뀐다.
+        self.fees = {"M": Decimal(self.settings.value("fee_M", "1.99")),
+                     "X": Decimal(self.settings.value("fee_X", "0.99"))}
+        self.usd_divide = 1  # 키움 달러 금액이 센트로 오면 100
+        self.rate = Decimal(str(self.settings.value("rate", "0")))
+        self.rate_found.connect(self.set_rate)
+        self.rate_timer = QTimer(self)
+        self.rate_timer.timeout.connect(self.load_rate)
+        self.rate_timer.start(3_600_000)
         self.funds_timer = QTimer(self)
         self.funds_timer.setSingleShot(True)
         self.funds_timer.timeout.connect(self.request_funds)
@@ -296,13 +309,6 @@ class Window(QWidget):
         self.table = make_table(["종목", "방향", "수량", "가격", "상태", ""], 104)
         self.table.setColumnWidth(4, 260)
 
-        self.main_fee = money_box(float(self.settings.value("main_fee", 1.99)))
-        self.micro_fee = money_box(float(self.settings.value("micro_fee", 0.99)))
-        setup = QFormLayout()
-        setup.addRow("본주 편도 수수료($/계약, 체결되면 키움 값으로 자동 변경)", self.main_fee)
-        setup.addRow("마이크로 편도 수수료($/계약, 체결되면 키움 값으로 자동 변경)", self.micro_fee)
-        setup_box = QGroupBox("설정 (자동 저장)")
-        setup_box.setLayout(setup)
         self.status = label("caption")  # 마지막 안내 한 줄
         self.status.setWordWrap(True)
 
@@ -313,12 +319,7 @@ class Window(QWidget):
         order_page = QWidget()
         tabs.addTab(order_page, "주문")
         tabs.addTab(self._build_trades(), "거래 내역")
-        tabs.addTab(self._build_assets(setup), "자산")
-        setup_page = QWidget()
-        setup_layout = QVBoxLayout(setup_page)
-        setup_layout.addWidget(setup_box)
-        setup_layout.addStretch()
-        tabs.addTab(setup_page, "설정")
+        tabs.addTab(self._build_assets(), "자산")
         outer.addWidget(tabs, 1)
         outer.addWidget(self.status)
         page_columns = QHBoxLayout(order_page)
@@ -343,8 +344,6 @@ class Window(QWidget):
             box.valueChanged.connect(self.refresh)
         self.base.setKeyboardTracking(False)
         self.base.valueChanged.connect(self.save_base)
-        for box in (self.main_fee, self.micro_fee):
-            box.valueChanged.connect(self.save_fees)
 
     def _build_funds(self):
         grid = QGridLayout()
@@ -431,20 +430,9 @@ class Window(QWidget):
         layout.addWidget(self.trade_table)
         return page
 
-    def _build_assets(self, setup):
-        self.rate = money_box(float(self.settings.value("rate", 0)), 2, 10000, 1)
-        self.rate.valueChanged.connect(self.save_rate)
-        self.usd_unit = QComboBox()
-        self.usd_unit.addItems(["그대로", "÷100 (센트로 올 때)"])
-        self.usd_unit.setCurrentIndex(int(self.settings.value("usd_unit", 0)))
-        self.usd_unit.currentIndexChanged.connect(self.save_usd_unit)
-        self.verified = QCheckBox("위 금액이 영웅문과 같음 (체크해야 기록 시작)")
-        self.verified.setChecked(self.settings.value("verified", "0") == "1")
-        self.verified.toggled.connect(self.save_verified)
-        setup.addRow("환율(원/달러)", self.rate)
-        setup.addRow("키움 달러 금액 단위", self.usd_unit)
-        setup.addRow(self.verified)
-
+    def _build_assets(self):
+        self.rate_label = label("caption")
+        self.rate_label.setOpenExternalLinks(True)
         self.period = label("money")
         self.view = QComboBox()
         self.view.addItems(["거래별", "날짜별"])
@@ -452,6 +440,7 @@ class Window(QWidget):
         head = QHBoxLayout()
         head.addWidget(self.view)
         head.addWidget(self.period, 1)
+        head.addWidget(self.rate_label)
         self.history_table = make_table(
             ["일시", "내용", "총 자산", "증감액", "증감률", "누적"])
         for column, width in enumerate((160, 280, 130, 110, 80)):
@@ -486,30 +475,45 @@ class Window(QWidget):
         self.settings.setValue(f"{self.ticker}/leverage", self.base.value())
         self.refresh()
 
-    def save_fees(self, *_):
-        self.settings.setValue("main_fee", self.main_fee.value())
-        self.settings.setValue("micro_fee", self.micro_fee.value())
-        self.refresh()
-
     # ---------- 자산 ----------
     @property
     def practice(self):
         return isinstance(self.broker, SimBroker)
 
-    def save_rate(self, *_):
-        self.settings.setValue("rate", self.rate.value())
-        self.show_funds()
+    def load_rate(self):
+        """환율을 뒤에서 조회한다. 실패하면 마지막으로 받은 값을 계속 쓴다."""
+        def work():
+            found = fetch_rate()
+            if found:
+                self.rate_found.emit(*found)
 
-    def save_usd_unit(self, index):
-        self.settings.setValue("usd_unit", index)
-        self.verified.setChecked(False)  # 단위를 바꿨으면 다시 대조해야 한다.
-        self.show_funds()
+        threading.Thread(target=work, daemon=True).start()
 
-    def save_verified(self, checked):
-        self.settings.setValue("verified", "1" if checked else "0")
+    def set_rate(self, rate, date="", source=""):
+        first, self.rate = not self.rate, Decimal(rate)
+        self.settings.setValue("rate", str(self.rate))
+        self.settings.setValue("rate_info", f"{date} · {source}")
         self.show_funds()
-        if checked:
-            self.request_funds()
+        if first:  # 계좌 금액이 환율보다 먼저 왔으면 이제 기록한다
+            self.record_assets()
+
+    def detect_usd_unit(self):
+        """키움 달러 금액이 센트 단위 정수로 왔는지 판단한다.
+
+        소수점이 있으면 달러, 없으면 센트가 붙은 값으로 본다. 보유 종목이 있으면
+        계산한 증거금과 맞는 쪽이 우선이다.
+        """
+        values = [v for v in self.funds.get("USD", {}).values() if v]
+        if self.practice or not values:
+            self.usd_divide = 1 if self.practice else self.usd_divide
+            return
+        self.usd_divide = 1 if any(v.as_tuple().exponent < 0 for v in values) else 100
+        margin = self.funds["USD"].get("margin")
+        estimated = sum(p.estimated_margin for p in self.positions().values())
+        if margin and estimated:
+            for divide in (1, 100):
+                if Decimal("0.5") <= margin / divide / estimated <= Decimal("1.5"):
+                    self.usd_divide = divide
 
     def on_account_changed(self, *_):
         self.funds.clear()
@@ -530,6 +534,8 @@ class Window(QWidget):
             return
         self.funds[currency] = values
         self.funds_new.add(currency)
+        if currency == "USD":
+            self.detect_usd_unit()
         self.show_funds()
         self.show_positions()
         if self.funds_new == {"KRW", "USD"}:
@@ -539,14 +545,13 @@ class Window(QWidget):
     def assets(self):
         """(원화, 달러, 묶인 증거금$, 유지증거금$, 주문가능$). 모르는 값은 None."""
         krw, usd = self.funds.get("KRW", {}), self.funds.get("USD", {})
-        divide = 100 if self.usd_unit.currentIndex() and not self.practice else 1
-        dollars = [None if usd.get(k) is None else usd[k] / divide
+        dollars = [None if usd.get(k) is None else usd[k] / self.usd_divide
                    for k in ("deposit", "margin", "maintenance", "available")]
         return (krw.get("deposit"), *dollars)
 
     def show_funds(self):
         krw, usd, margin, maintenance, available = self.assets()
-        rate = dec(self.rate)
+        rate = self.rate
         total = (krw + usd * rate
                  if krw is not None and usd is not None and rate else None)
         missing = "조회 안 됨" if self.funds else "-"
@@ -563,18 +568,18 @@ class Window(QWidget):
             self.fund_labels[key].setText(text)
         notices = []
         if self.funds and not rate:
-            notices.append("설정에서 환율을 입력해야 총 자산이 계산됩니다.")
-        if self.funds and not self.practice and not self.verified.isChecked():
-            notices.append("키움 금액은 미확인입니다. 영웅문과 대조한 뒤 설정에서 체크하세요.")
+            notices.append("환율을 아직 받지 못해 총 자산을 계산할 수 없습니다. 인터넷 연결을 확인하세요.")
+        info = self.settings.value("rate_info", "")
+        self.rate_label.setText(
+            f"환율 {rate:,.2f}원 · {info}" if rate else "")
         self.fund_notice.setText(" ".join(notices))
         self.fund_notice.setVisible(bool(notices))
 
     def record_assets(self):
         """거래가 있었으면 그 거래로, 없었는데 금액이 달라졌으면 '접속'으로 기록한다."""
         krw, usd, *_ = self.assets()
-        rate, account = dec(self.rate), self.account.currentText()
-        if (krw is None or usd is None or not rate
-                or not (self.practice or self.verified.isChecked())):
+        rate, account = self.rate, self.account.currentText()
+        if krw is None or usd is None or not rate:
             return
         past = self.history.of(account)
         if self.pending_labels:
@@ -610,19 +615,20 @@ class Window(QWidget):
         """키움이 통보한 수수료를 계약당 값으로 바꿔 이후 계산에 쓴다. 성공하면 True."""
         if order.whole_fee is None:
             return False
-        box = self.main_fee if order.tag[0] == "M" else self.micro_fee
         name = "본주" if order.tag[0] == "M" else "마이크로"
-        if order.whole_fee == dec(box):  # 이미 계약당 값으로 온 경우
+        if order.whole_fee == self.fees[order.tag[0]]:  # 이미 계약당 값으로 온 경우
             return True
         fee = abs(order.whole_fee) / order.qty
         if not Decimal("0.1") <= fee <= 20:  # 단위가 달러가 아닌 것으로 보인다
             self.note(f"키움 {name} 수수료 값({order.kiwoom_fee})이 이상해 "
-                      "설정값을 그대로 씁니다.")
+                      "기존 값을 그대로 씁니다.")
             return False
-        old = dec(box)
-        box.setValue(float(fee))
-        if dec(box) != old:
-            self.note(f"{name} 편도 수수료를 키움 값으로 변경: ${old} → ${dec(box)}")
+        fee, old = fee.quantize(Decimal("0.01")), self.fees[order.tag[0]]
+        if fee != old:
+            self.fees[order.tag[0]] = fee
+            self.settings.setValue(f"fee_{order.tag[0]}", str(fee))
+            self.note(f"{name} 편도 수수료를 키움 값으로 변경: ${old} → ${fee}")
+            self.refresh()
         return True
 
     def add_trade(self, filled):
@@ -631,7 +637,7 @@ class Window(QWidget):
         for order in filled:
             kind = order.tag[0]
             counts[kind] += order.filled * (1 if order.side == BUY else -1)
-            fee += order.filled * dec(self.main_fee if kind == "M" else self.micro_fee)
+            fee += order.filled * self.fees[kind]
         self.trades.add(Trade(
             datetime.now().isoformat(timespec="seconds"), filled[0].account,
             f"{filled[0].ticker} {filled[0].month}", counts["M"], counts["X"], filled[0].price, fee,
@@ -646,7 +652,7 @@ class Window(QWidget):
                      BUY if t.main * 10 + t.micro > 0 else SELL,
                      f"{t.main:+d}" if t.main else "-",
                      f"{t.micro:+d}" if t.micro else "-",
-                     f"${t.price}", f"${t.fee:.2f}", "키움 체결값" if t.kiwoom_fee else "설정값")
+                     f"${t.price}", f"${t.fee:.2f}", "키움 체결값" if t.kiwoom_fee else "기본값")
             for column, value in enumerate(cells):
                 self.trade_table.setItem(i, column, QTableWidgetItem(value))
 
@@ -838,12 +844,12 @@ class Window(QWidget):
         if self.micro_only:  # 틱 가치와 수수료가 마이크로 값인 한 다리 주문
             return Plan(
                 side, self.only_qty.value(), 0, self.order_price(side),
-                Decimal(self.base_of(self.ticker)), dec(self.micro_fee), Decimal(0), bid, ask,
+                Decimal(self.base_of(self.ticker)), self.fees["X"], Decimal(0), bid, ask,
                 main_tick_value=Decimal("0.1"))
         return Plan(
             side, self.main_qty.value(), self.main_qty.value() * self.micro_per_main,
-            self.order_price(side), Decimal(self.base_of(self.ticker)), dec(self.main_fee),
-            dec(self.micro_fee), bid, ask)
+            self.order_price(side), Decimal(self.base_of(self.ticker)), self.fees["M"],
+            self.fees["X"], bid, ask)
 
     def positions(self):
         """현재 계좌에서 이 프로그램으로 체결된 잔고를 종목과 월물별로 묶는다."""
@@ -865,8 +871,7 @@ class Window(QWidget):
                              self.marks.get(codes.get(k))) for k in "MX"))
             for (ticker, month), (legs, codes) in held.items()
             if legs["M"].qty or legs["X"].qty}
-        trusted = self.practice or self.verified.isChecked()
-        return with_real_margin(positions, self.assets()[2] if trusted else None)
+        return with_real_margin(positions, self.assets()[2])
 
     def show_positions(self):
         def held(qty):
@@ -1061,4 +1066,5 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     window = Window()
     window.show()
+    window.load_rate()
     sys.exit(app.exec_())

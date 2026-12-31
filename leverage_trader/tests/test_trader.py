@@ -14,6 +14,7 @@ import app as app_module
 from broker import Broker, KiwoomBroker, Order
 from history import History, Snapshot
 from margins import whole_leverage
+import rates
 from core import BUY, SELL, Plan
 
 qt = QApplication.instance() or QApplication([])
@@ -355,22 +356,18 @@ def test_history_by_day_by_trade_and_period(tmp_path):
 def funds(broker, usd, krw=1_000_000):
     broker.funds.emit("ACC", "KRW", {"deposit": D(krw), "margin": None,
                                      "maintenance": None})
-    broker.funds.emit("ACC", "USD", {"deposit": D(usd), "margin": D(3600),
-                                     "maintenance": D(3200)})
+    broker.funds.emit("ACC", "USD", {"deposit": D(usd), "margin": D("3600.00"),
+                                     "maintenance": D("3200.00")})
 
 
-def test_kiwoom_funds_recorded_only_after_verification(window):
+def test_kiwoom_funds_are_recorded(window):
     broker = kiwoom()
     w = window(broker)
-    w.rate.setValue(1400)
+    w.set_rate(1400)
     funds(broker, 10000)
     assert w.fund_labels["total"].text() == "₩15,000,000"
     assert w.fund_labels["margin"].text() == "$3,600.00"
-    assert "미확인" in w.fund_notice.text()
-    assert not w.history.items
-
-    w.verified.setChecked(True)
-    funds(broker, 10000)
+    assert not w.fund_notice.text()
     funds(broker, 10000)  # 달라진 것이 없으면 늘리지 않는다
     assert [s.label for s in w.history.items] == ["접속 (시작 자산)"]
 
@@ -387,8 +384,7 @@ def test_kiwoom_funds_recorded_only_after_verification(window):
 def test_missing_funds_are_not_shown_as_numbers(window):
     broker = kiwoom()
     w = window(broker)
-    w.rate.setValue(1400)
-    w.verified.setChecked(True)
+    w.set_rate(1400)
 
     def answer(name, *args):
         return {"통화코드": "USD", "외화예수금": "0000012345.67",
@@ -428,7 +424,7 @@ def test_trade_history_is_kept_after_restart(window):
     broker.apply_chejan(micro.code, "2", 3, 0, 3, "체결", "1.50")
     row = [w.trade_table.item(0, c).text() for c in range(1, 8)]
     assert row == ["NVDA H27", "매수", "+1", "-3", "$180.01", "$3.00", "키움 체결값"]
-    assert (w.main_fee.value(), w.micro_fee.value()) == (1.5, 0.5)
+    assert w.fees == {"M": D("1.5"), "X": D("0.5")}
     assert w.big_cost.text() == "$8.60"  # 수수료 6.00 + 스프레드 2.60
     assert window(kiwoom()).trade_table.rowCount() == 1
 
@@ -436,7 +432,7 @@ def test_trade_history_is_kept_after_restart(window):
 def test_practice_mode_end_to_end(window):
     w = window(kiwoom())
     w.connect_broker()
-    w.rate.setValue(1400)
+    w.set_rate(1400)
     w.request_funds()
     assert w.fund_labels["usd"].text() == "$10,000.00"
     w.broker.step()
@@ -469,7 +465,7 @@ def test_unclear_fee_does_not_change_setting(window, events):
     w.side_buttons[BUY].click()
     for remain, filled, fee in events:
         broker.apply_chejan("XNVDAH27", "1", 3, remain, filled, "체결", fee)
-    assert w.micro_fee.value() == 0.99
+    assert w.fees["X"] == D("0.99")
     assert w.trade_table.item(0, 6).text() == "$2.97"
 
 
@@ -590,21 +586,42 @@ def test_kiwoom_last_price_signal():
 def test_balance_uses_real_margin_from_kiwoom(window):
     broker = kiwoom()
     w = window(broker)
-    w.rate.setValue(1400)
+    w.set_rate(1400)
     w.side_buttons[BUY].click()
     fill(w)
     w.on_last("SNVDAH27", D("180.46"))
     w.on_quote("SNVDAH27", D("180.45"), D("180.47"))
 
     def answer(margin):
-        broker.funds.emit("ACC", "USD", {"deposit": D(10000), "margin": D(margin)})
+        broker.funds.emit("ACC", "USD", {"deposit": D("10000.00"), "margin": D(margin)})
         return balance(w)[0][4:]
 
-    assert answer(4500)[1] == "약 $4,680"  # 영웅문과 대조하기 전
-    w.verified.setChecked(True)
-    assert answer(4500) == ["2.80배", "$4,500.00", "+$45.00", "+1.00%"]
-    assert answer(0)[1] == "약 $4,680"  # 아직 갱신 전
-    assert answer(12000)[1] == "약 $4,680"  # 다른 포지션이 섞인 금액
+    assert answer("4500.00") == ["2.80배", "$4,500.00", "+$45.00", "+1.00%"]
+    assert answer("0")[1] == "약 $4,680"  # 아직 갱신 전
+    assert answer("12000.00")[1] == "약 $4,680"  # 다른 포지션이 섞인 금액
+
+
+def test_dollar_unit_is_detected(window):
+    broker = kiwoom()
+    w = window(broker)
+
+    def shown(deposit, margin="0"):
+        broker.funds.emit("ACC", "USD", {"deposit": D(deposit), "margin": D(margin)})
+        return w.fund_labels["usd"].text()
+
+    assert shown("12345.67") == "$12,345.67"
+    assert shown("1234567") == "$12,345.67"  # 센트가 붙은 정수
+    w.side_buttons[BUY].click()
+    fill(w)
+    assert shown("1234567", "450000") == "$12,345.67"
+    assert shown("12345", "4500") == "$12,345.00"  # 증거금이 맞는 쪽이 우선
+
+
+def test_rate_answer_is_parsed_and_checked():
+    raw = '{"rates": {"KRW": 1333.876}, "date": "2026-12-30"}'
+    assert rates.parse_rate(raw, "date") == (D("1333.88"), "2026-12-30")
+    with pytest.raises(ValueError):
+        rates.parse_rate('{"rates": {"KRW": 1.3}}', "date")
 
 
 def test_whole_leverage_matches_article_and_legal_cap():
@@ -634,3 +651,12 @@ def test_unknown_ticker_asks_for_leverage(window):
     assert w.base.value() == 5 and w.base_notice.text()
     w.base.setValue(4)
     assert w.base.value() == 4 and not w.base_notice.text()
+
+
+def test_first_asset_is_recorded_when_rate_arrives_late(window):
+    broker = kiwoom()
+    w = window(broker)
+    funds(broker, 10000)
+    assert not w.history.items and "환율" in w.fund_notice.text()
+    w.set_rate("1333.88", "2026-12-30", "출처")
+    assert len(w.history.items) == 1 and not w.fund_notice.text()
