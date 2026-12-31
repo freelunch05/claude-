@@ -138,6 +138,10 @@ def make_table(headers):
     return table
 
 
+def whole_dollars(value):
+    return f"{'-' if value < 0 else '+'}${abs(value):,.0f}"
+
+
 class Window(QWidget):
     rate_found = pyqtSignal(object, str, str)
     carry_found = pyqtSignal(object, object)  # (티커, 월물) 또는 "국채", 결과
@@ -593,7 +597,7 @@ class Window(QWidget):
     def _build_carry(self):
         self.carry_table = make_table(
             ["종목", "현물 가격", "선물 가격", "기준", "만기까지", "연 이자 비용", "레버리지",
-             "증거금 대비 연 이자", "검증"])
+             "증거금 대비 연 이자", "증거금 대비 3개월 이자", "3개월 이자 (1계약)", "검증"])
         info = label("caption", "매수 기준입니다. +는 내는 이자, -는 받는 이자이고 매도는 반대입니다. "
                      "가격이 그대로일 때의 값이며, 가격이 움직인 손익은 들어 있지 않습니다.\n"
                      "국채는 앞이 단기금리로 구한 보수적인 값, 뒤가 선물 만기에 실제로 인도되는 국채의 재무부 "
@@ -705,36 +709,40 @@ class Window(QWidget):
         self.show_carry()
 
     def show_carry(self):
-        def spread(value, safe, digits):
-            if safe is None:
-                return f"{value:+.{digits}f}%"
-            low, high = sorted((safe, value), reverse=True)
-            return f"{low:+.{digits}f} ~ {high:+.{digits}f}%"
+        def spread(cost, times, digits):
+            values = {cost.rate, cost.rate if cost.safe is None else cost.safe}
+            return " ~ ".join(f"{v * times:+.{digits}f}"
+                              for v in sorted(values, reverse=True)) + "%"
+
+        def dollars(cost, amount):
+            values = {cost.rate, cost.rate if cost.safe is None else cost.safe}
+            return " ~ ".join(whole_dollars(v / 400 * amount)
+                              for v in sorted(values, reverse=True))
 
         rows = []
         for ticker in self.ticker_buttons:
             key = self.carry_key(ticker)
             cost = self.carry.get(key)
             if cost:
-                rows.append((contract_name(*key), cost, Decimal(self.base_of(ticker))))
+                rows.append((contract_name(*key), cost, float(self.base_of(ticker)),
+                             cost.future * 100))
         for bond in BONDS:
             cost = bond_cost(bond, self.bond_days)
             if cost:
                 month = int(self.bond_days[max(self.bond_days)]["first"][5:7])
                 rows.append((f"{bond.name}-{month}월", cost,
-                             Decimal(cost.future * 1000 / bond.margin)))
+                             cost.future * 1000 / bond.margin, cost.future * 1000))
         self.carry_table.setRowCount(len(rows))
-        for row, (name, cost, leverage) in enumerate(rows):
-            times, safe = float(leverage), cost.safe
+        for row, (name, cost, times, amount) in enumerate(rows):
             cells = (name, f"${cost.spot:,.2f}" + (f" ({cost.detail})" if cost.detail else ""),
                      f"${cost.future:,.2f}", cost.when, f"{cost.days}일",
-                     spread(cost.rate, safe, 1),
+                     spread(cost, 1, 1),
                      f"약 {times:.0f}배",
-                     spread(cost.rate * times, None if safe is None else safe * times, 0),
+                     spread(cost, times, 0), spread(cost, times / 4, 1), dollars(cost, amount),
                      cost.check)
             for column, value in enumerate(cells):
                 item = QTableWidgetItem(value)
-                if column in (5, 7):  # 내는 이자는 손실 색, 받는 이자는 이익 색
+                if column in (5, 7, 8, 9):  # 내는 이자는 손실 색, 받는 이자는 이익 색
                     item.setForeground(LOSS if cost.rate > 0 else GAIN)
                 self.carry_table.setItem(row, column, item)
         self.show_carry_line()
@@ -744,9 +752,12 @@ class Window(QWidget):
         cost = self.carry.get(self.carry_key(self.ticker))
         self.carry_line.setVisible(bool(cost))
         if cost:
-            whole = cost.rate * float(self.plan(BUY).leverage)
+            plan = self.plan(BUY)
+            whole = cost.rate * float(plan.leverage)
+            quarter = whole_dollars(whole / 400 * float(plan.margin))
             self.carry_line.setText(
-                f"연 이자 비용 {cost.rate:+.1f}%  →  증거금 대비 연 {whole:+.1f}%  (매수 기준, 매도는 반대)\n"
+                f"연 이자 비용 {cost.rate:+.1f}%  →  증거금 대비 연 {whole:+.1f}%, "
+                f"3개월마다 {whole / 4:+.1f}% ({quarter})  (매수 기준, 매도는 반대)\n"
                 f"현물 ${cost.spot:,.2f} · 선물 ${cost.future:,.2f} · 만기 {cost.days}일 · {cost.when}"
                 + ("" if cost.ok else " · 두 값이 달라 참고만"))
 

@@ -1159,9 +1159,11 @@ def test_carry_is_shown_with_leverage(window):
            "ZB": [-2.4, 70.47, 105.28, 90, 3.0, "2045-11-15", 3.1, 5.5, 0.6675],
            "UB": [-1.5, 78.97, 106.38, 90, 4.0, "2052-11-15", 4.0, 5.5, 0.7405]}
     w.on_carry("국채", {"2026-12-28": day, "2026-12-29": day, "2026-12-30": day})
-    table = [[w.carry_table.item(r, c).text() for c in range(9)] for r in range(3)]
+    table = [[w.carry_table.item(r, c).text() for c in range(11)] for r in range(3)]
+    assert table[0][8:10] == ["+5.0%", "+$136"]  # 135.75 x 100주 x 4% / 4
+    assert table[2][8:10] == ["-5.2 ~ -7.7%", "-$269 ~ -$399"]
     assert table[0][0] == "엔비디아-3월" and table[0][5:8] == ["+4.0%", "약 5배", "+20%"]
     assert table[2][0] == "미국채 울트라-3월" and table[2][5:8] == ["-1.0 ~ -1.5%", "약 21배", "-21 ~ -31%"]
     assert table[1][1] == "$105.57 (3% 2045년 11월 만기, 실제 $70.47)"
-    assert "증거금 대비 연 +10.8%" in w.carry_line.text()  # 4% x 2.69배
+    assert "증거금 대비 연 +10.8%, 3개월마다 +2.7% (+$" in w.carry_line.text()  # 4% x 2.69배
     assert window(kiwoom()).bond_days  # 다시 켜도 남는다
