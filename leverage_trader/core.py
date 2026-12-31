@@ -170,6 +170,11 @@ class Position:
     main_mark: Decimal | None
     micro_mark: Decimal | None
     real_margin: Decimal | None = None  # 키움 조회값. 없으면 계산값을 쓴다
+    shared: bool = False  # real_margin이 여러 종목에 비율로 나눈 값
+
+    @property
+    def exact(self):
+        return self.real_margin is not None and not self.shared
 
     @property
     def shares(self):
@@ -205,15 +210,20 @@ class Position:
         return abs(net) / self.margin
 
 
-def with_real_margin(positions, total):
-    """키움이 알려준 계좌 전체 증거금을 보유 종목에 나눈다.
+def with_real_margin(positions, total, entered=None):
+    """종목별 증거금을 채운다.
 
-    한 종목만 있으면 전액이 그 종목의 실제 증거금이고, 여러 종목이면 계산값 비율로
-    나눈다. 계산값과 너무 다르면 아직 갱신 전이거나 이 프로그램 밖의 포지션이 섞인
-    것이므로 쓰지 않는다.
+    entered(진입할 때 저장한 증거금)가 있으면 그 값을 쓴다. 없는 종목은 계좌 전체에서
+    나머지를 나눠 갖는데, 하나뿐이면 실제 값이고 여럿이면 비율로 나눈 어림값이다.
+    계산값과 너무 다르면 갱신 전이거나 다른 상품이 섞인 것이므로 쓰지 않는다.
     """
-    estimated = sum(p.estimated_margin for p in positions.values())
-    if not total or not estimated or not Decimal("0.5") <= total / estimated <= Decimal("1.5"):
-        return positions
-    return {key: replace(p, real_margin=total * p.estimated_margin / estimated)
-            for key, p in positions.items()}
+    entered = entered or {}
+    result = {key: replace(p, real_margin=entered.get(key)) for key, p in positions.items()}
+    rest = {key: p for key, p in positions.items() if entered.get(key) is None}
+    estimated = sum(p.estimated_margin for p in rest.values())
+    left = (total or 0) - sum(m for m in entered.values() if m is not None)
+    if estimated and Decimal("0.5") <= left / estimated <= Decimal("1.5"):
+        for key, p in rest.items():
+            result[key] = replace(p, real_margin=left * p.estimated_margin / estimated,
+                                  shared=len(rest) > 1)
+    return result

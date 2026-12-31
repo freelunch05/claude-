@@ -19,6 +19,7 @@ from broker import KiwoomBroker, Order, SimBroker
 from core import BUY, SELL, Leg, Plan, Position, leverage_of, mark_price, opposite, with_real_margin
 from chart import AssetChart
 from contracts import month_choices, month_part, product_code, split_code
+from entry import EntryMargins
 from history import History, Snapshot, Store, Trade
 from margins import CME_MARGIN, whole_leverage
 from orderbook import OrderBook
@@ -159,6 +160,13 @@ class Window(QWidget):
         self.held = None  # 키움이 알려준 잔고. 아직 못 받았으면 None
         self.counted = {}  # 주문 tag -> 위 잔고에 이미 들어간 체결 수량
         self.held_codes = []  # 잔고에 있는 종목코드
+        self.entry = EntryMargins()
+        self.before = None  # 마지막 주문 직전의 증거금 상태
+        self.settle_tries = 0
+        # 증거금이 바뀌면(시세, 증거금률) 주문 직전 값도 낡으므로 가끔 다시 받는다.
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.timeout.connect(self.refresh_funds)
+        self.refresh_timer.start(60_000)
         self.positions_timer = QTimer(self)
         self.positions_timer.setSingleShot(True)
         self.positions_timer.timeout.connect(self.request_positions)
@@ -564,7 +572,9 @@ class Window(QWidget):
 
     def on_account_changed(self, *_):
         self.funds.clear()
-        self.held, self.counted = None, {}
+        self.held, self.counted, self.before = None, {}, None
+        self.entry = EntryMargins(
+            "{}" if self.practice else self.settings.value(self.entry_key(), "{}"))
         self.pending_labels.clear()
         self.show_funds()
         self.show_history()
@@ -577,6 +587,30 @@ class Window(QWidget):
             self.funds_new.clear()
             self.broker.request_funds(account)
             self.positions_timer.start(400)
+
+    def refresh_funds(self):
+        if not self.has_open_orders():
+            self.request_funds()
+
+    def entry_key(self):
+        return f"entry_margin/{self.account.currentText()}"
+
+    def settle_entry(self):
+        """체결 뒤 증거금이 들어오면 늘어난 만큼을 그 종목의 진입 증거금으로 저장한다."""
+        if self.before is None or self.has_open_orders():
+            return
+        positions = self.positions()
+        done = self.entry.settle(
+            self.before, self.assets()[2], positions.get(self.before.key))
+        self.settle_tries += 1
+        if done:
+            self.before = None
+            if not self.practice:
+                self.settings.setValue(self.entry_key(), self.entry.dump())
+        elif self.settle_tries >= 4:  # 끝내 맞지 않으면 어림값으로 둔다
+            self.before = None
+        else:
+            self.funds_timer.start(2000)
 
     def request_positions(self):
         if self.broker and self.account.currentText():
@@ -606,6 +640,7 @@ class Window(QWidget):
         self.funds_new.add(currency)
         if currency == "USD":
             self.detect_usd_unit()
+            self.settle_entry()
         self.show_funds()
         self.show_positions()
         if self.funds_new == {"KRW", "USD"}:
@@ -966,7 +1001,8 @@ class Window(QWidget):
                              self.marks.get(codes.get(k))) for k in "MX"))
             for (ticker, month), (legs, codes) in held.items()
             if legs["M"].qty or legs["X"].qty}
-        return with_real_margin(positions, self.assets()[2])
+        return with_real_margin(positions, self.assets()[2], {
+            key: self.entry.get(key, p) for key, p in positions.items()})
 
     def show_positions(self):
         def held(qty):
@@ -980,8 +1016,8 @@ class Window(QWidget):
         for row, ((ticker, month), p) in enumerate(positions.items()):
             profit, percent = p.profit, p.profit_percent
             cells = (f"{ticker} {month}", p.side, held(p.main.qty), held(p.micro.qty),
-                     f"{p.leverage:.2f}배" if p.real_margin else leverage_text(p.leverage),
-                     f"${p.margin:,.2f}" if p.real_margin else f"약 ${p.margin:,.0f}",
+                     f"{p.leverage:.2f}배" if p.exact else leverage_text(p.leverage),
+                     f"${p.margin:,.2f}" if p.exact else f"약 ${p.margin:,.0f}",
                      "시세 대기" if profit is None else signed_dollars(profit),
                      "-" if percent is None else f"{percent:+.2f}%")
             for column, value in enumerate(cells):
@@ -1094,6 +1130,10 @@ class Window(QWidget):
         cautions = self.cautions(plan)
         if (self.confirm.isChecked() or cautions) and not self.ask(orders, cautions):
             return
+        key = (orders[0].ticker, orders[0].month)
+        self.before = self.entry.before(
+            key, self.assets()[2], self.positions().get(key))
+        self.settle_tries = 0
         self.active = orders
         self.sent += orders
         for i, order in enumerate(orders):

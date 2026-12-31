@@ -727,3 +727,71 @@ def test_kiwoom_position_answer_is_parsed():
     del rows[0]["평균단가"]
     broker._on_tr("3003", "잔고|ACC", "opw30003", "rec")
     assert len(got) == 1 and notes  # 못 읽으면 틀린 잔고 대신 안내
+
+
+def test_entry_margin_is_kept_per_ticker(window):
+    broker = kiwoom()
+    w = window(broker)
+
+    def total(margin):
+        broker.funds.emit("ACC", "USD", {"deposit": D("20000.00"), "margin": D(margin)})
+        return {r[0]: r[5] for r in balance(w)}
+
+    def buy(ticker):
+        w.ticker_buttons[ticker].click()
+        w.on_quote(f"S{ticker}H27", D("179.99"), D("180.01"))
+        w.base.setValue(5)
+        w.side_buttons[BUY].click()
+        fill(w)
+
+    total("0.00")
+    buy("NVDA")
+    total("0.00")  # 아직 반영 전이면 기다린다
+    assert w.before is not None
+    assert total("4500.00") == {"NVDA H27": "$4,500.00"}
+    buy("TSLA")
+    assert total("8000.00") == {"NVDA H27": "$4,500.00", "TSLA H27": "$3,500.00"}
+    # 증거금률이 바뀌어도 진입할 때 값은 그대로다
+    assert total("9000.00") == {"NVDA H27": "$4,500.00", "TSLA H27": "$3,500.00"}
+
+    # 껐다 켜도 남고, 다른 곳에서 산 종목은 나머지를 갖는다
+    kiwoom_again = kiwoom()
+    w = window(kiwoom_again)
+    w.add_ticker("AAPL")
+    kiwoom_again.positions.emit("ACC", [
+        ("SNVDAH27", 1, D("180.01")), ("XNVDAH27", -3, D("180.01")),
+        ("STSLAH27", 1, D("180.01")), ("XTSLAH27", -3, D("180.01")),
+        ("SAAPLH27", 1, D("180.00"))])
+    kiwoom_again.funds.emit("ACC", "USD", {"deposit": D("20000.00"), "margin": D("11600.00")})
+    assert {r[0]: r[5] for r in balance(w)} == {
+        "NVDA H27": "$4,500.00", "TSLA H27": "$3,500.00", "AAPL H27": "$3,600.00"}
+    # 영웅문에서 수량을 바꾸면 저장값을 쓰지 않고 어림값으로 표시한다
+    kiwoom_again.positions.emit("ACC", [
+        ("SNVDAH27", 2, D("180.01")), ("STSLAH27", 1, D("180.01")),
+        ("XTSLAH27", -3, D("180.01")), ("SAAPLH27", 1, D("180.00"))])
+    shown = {r[0]: r[5] for r in balance(w)}
+    assert shown["TSLA H27"] == "$3,500.00" and shown["NVDA H27"].startswith("약")
+
+
+def test_closing_updates_entry_margin(window):
+    broker = kiwoom()
+    w = window(broker)
+
+    def total(margin):
+        broker.funds.emit("ACC", "USD", {"deposit": D("20000.00"), "margin": D(margin)})
+        return balance(w)
+
+    total("0.00")
+    w.main_qty.setValue(2)
+    w.side_buttons[BUY].click()
+    fill(w)
+    assert total("9000.00")[0][5] == "$9,000.00"
+    w.main_qty.setValue(1)
+    w.price_mode.setCurrentIndex(app_module.MANUAL)
+    w.price.setValue(180.01)
+    w.side_buttons[SELL].click()
+    fill(w)
+    assert total("4600.00")[0][5] == "$4,500.00"  # 진입 증거금의 절반
+    w.side_buttons[SELL].click()
+    fill(w)
+    assert total("0.00") == [] and not w.entry.items
