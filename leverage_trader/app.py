@@ -596,9 +596,9 @@ class Window(QWidget):
 
     def _build_carry(self):
         self.carry_table = make_table(
-            ["종목", "현물 가격", "선물 가격", "기준", "만기까지", "연 이자 비용", "레버리지",
+            ["종목", "현물 가격", "선물 가격", "기준", "만기까지", "연 이자", "레버리지",
              "증거금 대비 연 이자", "증거금 대비 3개월 이자", "3개월 이자 (1계약)", "검증"])
-        info = label("caption", "매수 기준입니다. +는 내는 이자, -는 받는 이자이고 매도는 반대입니다. "
+        info = label("caption", "매수 기준입니다. -는 내는 이자, +는 받는 이자이고 매도는 반대입니다. "
                      "가격이 그대로일 때의 값이며, 가격이 움직인 손익은 들어 있지 않습니다.\n"
                      "국채는 앞이 단기금리로 구한 보수적인 값, 뒤가 선물 만기에 실제로 인도되는 국채의 재무부 "
                      "마감가와 비교한 최근 5거래일 평균입니다.")
@@ -711,12 +711,12 @@ class Window(QWidget):
     def show_carry(self):
         def spread(cost, times, digits):
             values = {cost.rate, cost.rate if cost.safe is None else cost.safe}
-            return " ~ ".join(f"{v * times:+.{digits}f}"
+            return " ~ ".join(f"{-v * times:+.{digits}f}"
                               for v in sorted(values, reverse=True)) + "%"
 
         def dollars(cost, amount):
             values = {cost.rate, cost.rate if cost.safe is None else cost.safe}
-            return " ~ ".join(whole_dollars(v / 400 * amount)
+            return " ~ ".join(whole_dollars(-v / 400 * amount)
                               for v in sorted(values, reverse=True))
 
         rows = []
@@ -742,8 +742,8 @@ class Window(QWidget):
                      cost.check)
             for column, value in enumerate(cells):
                 item = QTableWidgetItem(value)
-                if column in (5, 7, 8, 9):  # 내는 이자는 손실 색, 받는 이자는 이익 색
-                    item.setForeground(LOSS if cost.rate > 0 else GAIN)
+                if column in (5, 7, 8, 9):  # 내는 이자 빨강, 받는 이자 파랑
+                    item.setForeground(GAIN if cost.rate > 0 else LOSS)
                 self.carry_table.setItem(row, column, item)
         self.show_carry_line()
 
@@ -753,10 +753,10 @@ class Window(QWidget):
         self.carry_line.setVisible(bool(cost))
         if cost:
             plan = self.plan(BUY)
-            whole = cost.rate * float(plan.leverage)
+            whole = -cost.rate * float(plan.leverage)  # 내는 이자는 -
             quarter = whole_dollars(whole / 400 * float(plan.margin))
             self.carry_line.setText(
-                f"연 이자 비용 {cost.rate:+.1f}%  →  증거금 대비 연 {whole:+.1f}%, "
+                f"연 이자 {-cost.rate:+.1f}%  →  증거금 대비 연 {whole:+.1f}%, "
                 f"3개월마다 {whole / 4:+.1f}% ({quarter})  (매수 기준, 매도는 반대)\n"
                 f"현물 ${cost.spot:,.2f} · 선물 ${cost.future:,.2f} · 만기 {cost.days}일 · {cost.when}"
                 + ("" if cost.ok else " · 두 값이 달라 참고만"))

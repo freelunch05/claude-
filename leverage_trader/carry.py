@@ -45,7 +45,7 @@ class Cost:
     when: str
     days: int
     rate: float  # 연 %. 매수한 쪽이 내면 +, 받으면 -
-    check: str  # 검증 결과
+    check: str  # 검증 결과. 화면에 나가는 글자라 내는 이자가 -
     ok: bool = True
     safe: float | None = None  # 국채: 단기금리로 구한 보수적인 값
     detail: str = ""  # 비교한 현물 국채. spot은 선물 기준(전환계수)으로 환산한 값
@@ -94,7 +94,7 @@ def compare_stock(part, meta, bars, futures):
         return None
     _, at, price, spot, _ = max(found, key=lambda f: f[1])
     rates = [f[4] for f in found]
-    check = " / ".join(f"{f[0]} {f[4]:.1f}%" for f in found)
+    check = " / ".join(f"{f[0]} {-f[4]:+.1f}%" for f in found)
     good = len(rates) == 2 and abs(rates[0] - rates[1]) <= 1.5 and all(-3 < r < 15 for r in rates)
     when = datetime.fromtimestamp(at).strftime("%m-%d %H:%M")
     return Cost(spot, price, when, round((expiry(part) - at) / 86400), sum(rates) / len(rates),
@@ -131,10 +131,10 @@ def live_stock(cost, spot, quotes, now, part):
     except ValueError:
         return cost
     rate = sum(rates) / len(rates)
-    check = " / ".join(f"{name} {r:.1f}%" for (name, _), r in zip(quotes, rates))
+    check = " / ".join(f"{name} {-r:+.1f}%" for (name, _), r in zip(quotes, rates))
     good = all(-3 < r < 15 for r in rates) and max(rates) - min(rates) <= 1.5
     if cost:  # 다른 출처(야후 선물 체결가)로 구한 값과 대조
-        check += f" / 다른 출처 {cost.rate:.1f}%"
+        check += f" / 다른 출처 {-cost.rate:+.1f}%"
         good = good and abs(cost.rate - rate) <= 1.5
     bid, ask = quotes[0][1]
     return Cost(price, float(bid + ask) / 2, "실시간", round((expiry(part) - now) / 86400), rate,
