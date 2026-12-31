@@ -1,4 +1,4 @@
-"""거래 내역, 그리고 거래마다 남기는 자산 기록과 증감률."""
+"""거래 내역, 그리고 거래마다 남기는 손익 기록. 입출금은 손익에 넣지 않는다."""
 import json
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta
@@ -16,6 +16,7 @@ class Snapshot:
     opened: Decimal = Decimal(0)  # 이 거래로 새로 넣은 증거금($). 0이면 없음 또는 모름
     closed: Decimal = Decimal(0)  # 이 거래로 청산한 몫의 증거금($)
     exact: bool = True  # 증거금이 키움 실제 값인지 (아니면 "약")
+    profit: Decimal = Decimal("NaN")  # 실현손익 - 수수료($). 예전 기록에는 없다
 
     @property
     def is_trade(self):
@@ -46,17 +47,12 @@ class Trade:
 class Row:
     when: str
     label: str
-    total: Decimal  # 그래프용 총 자산(원)
     margin: Decimal | None  # 거래에 넣었던 증거금($)
     exact: bool
-    change: Decimal | None  # 증감액($). 환율 변동은 뺀다
+    profit: Decimal  # 손익($)
     percent: Decimal | None  # 증거금 대비 %
-    cumulative: Decimal | None  # 첫 기록 대비 총 자산 %
+    cumulative: Decimal  # 첫 거래부터 쌓인 손익($)
     count: str = ""  # 날짜별 보기의 거래 건수
-
-
-def percent(new, old):
-    return (new - old) / old * 100 if old > 0 else None
 
 
 class Store:
@@ -87,49 +83,51 @@ class Store:
 class History(Store):
     kind = Snapshot
 
+    def trades(self, account):
+        """[(기록, 손익$)]. 손익이 없는 예전 기록은 계좌 금액 차이로 대신한다."""
+        items, found = self.of(account), []
+        for i, s in enumerate(items):
+            if not s.is_trade:
+                continue
+            profit = s.profit
+            if profit.is_nan():
+                old = items[i - 1] if i else s
+                profit = s.usd - old.usd + (s.krw - old.krw) / s.rate
+            found.append((s, profit))
+        return found
+
     def by_trade(self, account):
-        items = self.of(account)
-        return [_row(s.time.replace("T", " "), s.label, s, items[0],
-                     s.opened + s.closed, s.exact, change)
-                for s, change in zip(items, _changes(items))]
+        return _rows([(s.time.replace("T", " "), s.label, s.opened + s.closed, s.exact,
+                       profit, "") for s, profit in self.trades(account)])
 
     def by_day(self, account):
-        """하루 거래를 한 줄로 묶는다. 거래한 날의 증감에는 입출금을 넣지 않는다."""
-        items, days = self.of(account), {}
-        for s, change in zip(items, _changes(items)):
-            days.setdefault(s.day, []).append((s, change))
-        rows = []
+        """하루 거래를 한 줄로 묶는다."""
+        days = {}
+        for s, profit in self.trades(account):
+            days.setdefault(s.day, []).append((s, profit))
+        entries = []
         for day, pairs in days.items():
-            trades = [(s, c) for s, c in pairs if s.is_trade]
-            changes = [c for _, c in trades or pairs if c is not None]
+            items = [s for s, _ in pairs]
             # 같은 증거금을 진입과 청산에서 두 번 세지 않는다.
-            margin = max(sum(s.opened for s, _ in trades), sum(s.closed for s, _ in trades))
-            if any(not s.opened + s.closed for s, _ in trades):
+            margin = max(sum(s.opened for s in items), sum(s.closed for s in items))
+            if any(not s.opened + s.closed for s in items):
                 margin = 0  # 증거금을 모르는 예전 기록이 섞이면 비율이 틀린다
-            rows.append(_row(day, ", ".join(s.label for s, _ in trades), pairs[-1][0],
-                             items[0], margin, all(s.exact for s, _ in trades),
-                             sum(changes) if changes else None, f"거래 {len(trades)}건"))
-        return rows
+            entries.append((day, ", ".join(s.label for s in items), margin,
+                            all(s.exact for s in items), sum(p for _, p in pairs),
+                            f"거래 {len(pairs)}건"))
+        return _rows(entries)
 
     def since(self, account, days, now=None):
-        """days일 전의 자산 대비 증감률. 그만큼 오래된 기록이 없으면 None."""
-        items = self.of(account)
-        if not items:
-            return None
-        if days is None:
-            return percent(items[-1].total, items[0].total)
-        limit = ((now or datetime.now()) - timedelta(days=days)).date().isoformat()
-        old = [s for s in items if s.day <= limit]
-        return percent(items[-1].total, old[-1].total) if old else None
+        """오늘을 포함한 최근 days일의 손익($). None이면 전체."""
+        first = "" if days is None else (
+            (now or datetime.now()) - timedelta(days=days - 1)).date().isoformat()
+        return sum((p for s, p in self.trades(account) if s.day >= first), Decimal(0))
 
 
-def _changes(items):
-    """직전 기록 대비 달러 증감. 환율 변동이 거래 손익으로 보이지 않게 환산은 지금 환율로 한다."""
-    return [None] * bool(items) + [
-        s.usd - p.usd + (s.krw - p.krw) / s.rate for p, s in zip(items, items[1:])]
-
-
-def _row(when, label, last, first, margin, exact, change, count=""):
-    return Row(when, label, last.total, margin or None, exact, change,
-               change / margin * 100 if margin and change is not None else None,
-               percent(last.total, first.total), count)
+def _rows(entries):
+    rows, total = [], Decimal(0)
+    for when, label, margin, exact, profit, count in entries:
+        total += profit
+        rows.append(Row(when, label, margin or None, exact, profit,
+                        profit / margin * 100 if margin else None, total, count))
+    return rows

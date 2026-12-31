@@ -19,8 +19,8 @@ from PyQt5.QtWidgets import (
 from broker import KiwoomBroker, Order, SimBroker
 from core import (
     BUY, SELL, Leg, Plan, Position, leverage_of, mark_price, opposite, traded_margin,
-    with_real_margin)
-from chart import AssetChart, money
+    traded_profit, with_real_margin)
+from chart import ProfitChart, money
 from contracts import month_choices, month_part, product_code, split_code
 from entry import EntryMargins
 from history import History, Snapshot, Store, Trade
@@ -370,7 +370,7 @@ class Window(QWidget):
         order_page = QWidget()
         tabs.addTab(order_page, "주문")
         tabs.addTab(self._build_trades(), "거래 내역")
-        tabs.addTab(self._build_assets(), "자산")
+        tabs.addTab(self._build_assets(), "손익")
         outer.addWidget(tabs, 1)
         outer.addWidget(self.status)
         page_columns = QHBoxLayout(order_page)
@@ -561,12 +561,12 @@ class Window(QWidget):
         head.addWidget(self.period, 1)
         head.addWidget(self.rate_label)
         self.history_table = make_table(
-            ["일시", "종목", "개수", "증거금", "증감액", "증감률", "누적 (총 자산)"])
+            ["일시", "종목", "개수", "증거금", "손익", "손익률", "누적 손익"])
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 6, 0, 0)
         layout.addLayout(head)
-        self.chart = AssetChart()
+        self.chart = ProfitChart()
         layout.addWidget(self.chart, 1)
         layout.addWidget(self.history_table, 1)
         return page
@@ -765,16 +765,18 @@ class Window(QWidget):
             self.funds_timer.start(2000)
             return
         self.record_tries = 0
-        opened, closed, exact = Decimal(0), Decimal(0), True
+        opened, closed, exact, profit = Decimal(0), Decimal(0), True, Decimal(0)
         if self.pending:
             text = ", ".join(label for label, *_ in self.pending)
             positions = self.positions()
             for _, before, filled in self.pending:
                 key = (filled[0].ticker, filled[0].month)
                 after = positions.get(key)
-                new, old = traded_margin(before, after, [
-                    (o.tag[0], o.filled if o.side == BUY else -o.filled, o.average)
-                    for o in filled])
+                fills = [(o.tag[0], o.filled if o.side == BUY else -o.filled, o.average)
+                         for o in filled]
+                new, old = traded_margin(before, after, fills)
+                profit += traded_profit(before, fills) - sum(
+                    o.filled * self.fees[o.tag[0]] for o in filled)
                 opened, closed = opened + new, closed + old
                 exact = exact and not (new and not after.exact or old and not before.exact)
         elif not past:
@@ -786,7 +788,7 @@ class Window(QWidget):
         self.pending.clear()
         self.history.add(Snapshot(
             datetime.now().isoformat(timespec="seconds"), account, text,
-            krw, usd, rate, opened, closed, exact))
+            krw, usd, rate, opened, closed, exact, profit))
         self.show_history()
 
     def queue_trade_record(self):
@@ -861,21 +863,17 @@ class Window(QWidget):
         self.chart.set_rows(rows)
         self.history_table.setRowCount(len(rows))
 
-        def signed(value, form, unit=""):
-            return "-" if value is None else f"{value:{form}}{unit}"
-
         for i, row in enumerate(reversed(rows)):  # 최신이 위
             margin = "-" if row.margin is None else (
                 ("" if row.exact else "약 ") + money(row.margin))
-            cells = (row.when, row.label, row.count, margin,
-                     "-" if row.change is None else money(row.change, True),
-                     signed(row.percent, "+.2f", "%"),
-                     signed(row.cumulative, "+.2f", "%"))
+            cells = (row.when, row.label, row.count, margin, money(row.profit, True),
+                     "-" if row.percent is None else f"{row.percent:+.2f}%",
+                     money(row.cumulative, True))
             for column, value in enumerate(cells):
                 self.history_table.setItem(i, column, QTableWidgetItem(value))
-        periods = (("1일", 1), ("1주", 7), ("1개월", 30), ("전체", None))
-        self.period.setText("총 자산    " + "    ".join(
-            f"{name} {signed(self.history.since(account, days), '+.2f', '%')}"
+        periods = (("오늘", 1), ("1주", 7), ("1개월", 30), ("전체", None))
+        self.period.setText("손익    " + "    ".join(
+            f"{name} {money(self.history.since(account, days), True)}"
             for name, days in periods))
 
     # ---------- 접속 ----------

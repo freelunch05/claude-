@@ -227,6 +227,17 @@ def traded_margin(before, after, fills):
     return opened, closed
 
 
+def traded_profit(before, fills):
+    """거래로 실현한 손익$ (수수료 제외). 진입만 했으면 0."""
+    total = Decimal(0)
+    for kind, signed, price in fills:
+        leg = Leg(100 if kind == "M" else 10)
+        if before:
+            leg = before.main if kind == "M" else before.micro
+        total += leg.fill(signed, price)[1]
+    return total
+
+
 def with_real_margin(positions, total, entered=None):
     """종목별 증거금을 채운다.
 

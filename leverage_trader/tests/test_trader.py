@@ -327,32 +327,30 @@ def test_mismatched_expiry_forces_confirmation(window, monkeypatch):
     assert asked and not broker.ocx.calls
 
 
-def snap(time, usd, label="거래", opened=0, closed=0, rate=1000):
-    return Snapshot(time, "ACC", label, D(1_000_000), D(usd), D(rate), D(opened), D(closed))
+def snap(time, usd, label="거래", opened=0, closed=0, profit="NaN"):
+    return Snapshot(time, "ACC", label, D(1_000_000), D(usd), D(1000), D(opened), D(closed),
+                    True, D(profit))
 
 
 def test_history_by_day_by_trade_and_period(tmp_path):
     history = History(tmp_path / "h.jsonl")
     for item in (snap("2026-12-01T09:00:00", 9000, "접속 (시작 자산)"),
-                 snap("2026-12-01T10:00:00", 9500, opened=4000),
-                 snap("2026-12-01T10:30:00", 9700, "접속 (입출금/외부 거래 등)"),
-                 snap("2026-12-01T11:00:00", 9450, closed=4000),
-                 snap("2026-12-09T10:00:00", 10000)):
+                 snap("2026-12-01T10:00:00", 8995, opened=4000, profit=-5),
+                 snap("2026-12-01T10:30:00", 90000, "접속 (입출금/외부 거래 등)"),  # 큰 입금
+                 snap("2026-12-01T11:00:00", 90500, closed=4000, profit=205),  # 입금이 섞여도
+                 snap("2026-12-09T10:00:00", 90550)):  # 손익이 없는 예전 기록
         history.add(item)
     history = History(tmp_path / "h.jsonl")  # 다시 켜도 남는다
-    days = history.by_day("ACC")
-    assert [(r.when, r.count, r.total, r.margin) for r in days] == [
-        ("2026-12-01", "거래 2건", 10_450_000, 4000), ("2026-12-09", "거래 1건", 11_000_000, None)]
-    assert (days[0].change, days[0].percent) == (250, D("6.25"))  # 입금 200은 뺀다
-    assert (days[1].change, days[1].percent, days[1].cumulative) == (550, None, 10)
     trades = history.by_trade("ACC")
-    assert [r.change for r in trades] == [None, 500, 200, -250, 550]
-    assert [r.percent for r in trades] == [None, D("12.5"), None, D("-6.25"), None]
+    assert [r.profit for r in trades] == [-5, 205, 50]
+    assert [r.percent for r in trades] == [D("-0.125"), D("5.125"), None]
+    assert [r.cumulative for r in trades] == [-5, 200, 250]
+    days = history.by_day("ACC")
+    assert [(r.when, r.count, r.profit, r.margin, r.percent, r.cumulative) for r in days] == [
+        ("2026-12-01", "거래 2건", 200, 4000, 5, 200), ("2026-12-09", "거래 1건", 50, None, None, 250)]
     now = app_module.datetime(2026, 12, 9, 12)
-    assert round(history.since("ACC", 7, now), 2) == D("5.26")
-    assert history.since("ACC", 30, now) is None
-    assert history.since("ACC", None, now) == 10
-    assert history.by_day("OTHER") == []
+    assert [history.since("ACC", n, now) for n in (1, 7, 30, None)] == [50, 50, 250, 250]
+    assert history.by_day("OTHER") == [] and history.since("OTHER", None) == 0
 
 
 def funds(broker, usd, krw=1_000_000, margin="3600.00"):
@@ -381,9 +379,10 @@ def test_kiwoom_funds_are_recorded(window):
     funds(broker, "9995.04")
     assert w.history.items[-1].label == "NVDA H27 본주 매수 1 / 마이크로 매도 3"
     assert len(w.history.items) == 2
-    assert len(w.chart.rows) == 2 and w.chart.rows[-1].total == 14_993_056
+    assert [round(r.cumulative, 2) for r in w.chart.rows] == [D("-4.96")]
     assert history_row(w)[1:6] == [
         "엔비디아-3월", "본주 매수 1 / 마이크로 매도 3", "$3,600.00", "-$4.96", "-0.14%"]
+    assert "오늘 -$4.96" in w.period.text()
 
 
 def history_row(w, row=0):
@@ -408,11 +407,11 @@ def test_close_is_measured_against_its_own_margin_without_fx(window):
     w.show_orders()
     funds(broker, 10000 - 5, margin="0.00")  # 청산 손익이 아직 반영되지 않은 응답
     assert len(w.history.items) == 2
-    funds(broker, 10000 - 5 + 67, margin="0.00")
+    funds(broker, 50000, margin="0.00")  # 그 사이 입금이 있어도 손익은 체결가로 계산한다
     assert history_row(w)[1:6] == [
-        "엔비디아-3월", "본주 매도 1 / 마이크로 매수 3", "$3,600.00", "+$67.00", "+1.86%"]
+        "엔비디아-3월", "본주 매도 1 / 마이크로 매수 3", "$3,600.00", "+$65.04", "+1.81%"]
     w.view.setCurrentIndex(1)
-    assert history_row(w)[1:6] == ["엔비디아-3월", "거래 2건", "$3,600.00", "+$62.00", "+1.72%"]
+    assert history_row(w)[1:6] == ["엔비디아-3월", "거래 2건", "$3,600.00", "+$60.08", "+1.67%"]
 
 
 def test_traded_margin_splits_partial_close():

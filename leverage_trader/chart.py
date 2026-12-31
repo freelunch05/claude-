@@ -1,4 +1,4 @@
-"""총 자산 추이 선 그래프. 점 위에 마우스를 올리면 값이 보인다."""
+"""누적 손익($) 선 그래프. 첫 거래 전을 0으로 두고 시작한다. 점 위에 마우스를 올리면 값이 보인다."""
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QPainter, QPen
 from PyQt5.QtWidgets import QWidget
@@ -12,7 +12,7 @@ def money(value, sign=False):
     return f"{mark}${abs(value):,.2f}"
 
 
-class AssetChart(QWidget):
+class ProfitChart(QWidget):
     def __init__(self):
         super().__init__()
         self.setMinimumHeight(230)
@@ -31,23 +31,23 @@ class AssetChart(QWidget):
     def _text_size(self):
         """글자 크기에 맞춘 금액 칸의 너비와 줄 높이."""
         metrics = self.fontMetrics()
-        return metrics.horizontalAdvance("₩000,000,000"), metrics.height() + 4
+        return metrics.horizontalAdvance("-$000,000.00"), metrics.height() + 4
 
     def points(self):
-        plot, values = self._plot(), [float(r.total) for r in self.rows]
+        plot, values = self._plot(), [0.0] + [float(r.cumulative) for r in self.rows]
         low, high = min(values), max(values)
-        margin = (high - low) * 0.1 or abs(high) * 0.01 or 1
+        margin = (high - low) * 0.1 or 1
         low, high = low - margin, high + margin
-        gap = plot.width() / max(len(values) - 1, 1)
+        gap = plot.width() / (len(values) - 1)
         return low, high, [
-            QPointF(plot.left() + i * gap if len(values) > 1 else plot.center().x(),
+            QPointF(plot.left() + i * gap,
                     plot.bottom() - (v - low) / (high - low) * plot.height())
             for i, v in enumerate(values)]
 
     def mouseMoveEvent(self, event):
         if self.rows:
             points = self.points()[2]
-            self.hover = min(range(len(points)),
+            self.hover = min(range(1, len(points)),
                              key=lambda i: abs(points[i].x() - event.x()))
             self.update()
 
@@ -72,12 +72,14 @@ class AssetChart(QWidget):
             p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
             p.setPen(MUTED)
             p.drawText(QRectF(0, y - line / 2, side, line), Qt.AlignRight | Qt.AlignVCenter,
-                       f"₩{low + (high - low) * i / 3:,.0f}")
-        ends = {0: Qt.AlignLeft, len(points) - 1: Qt.AlignRight}
-        for i, align in ends.items():
-            box = QRectF(plot.left(), plot.bottom() + 6, plot.width(), line)
-            p.drawText(box, align if len(points) > 1 else Qt.AlignHCenter,
-                       self.rows[i].when[:16])
+                       money(low + (high - low) * i / 3))
+        zero = plot.bottom() - (0 - low) / (high - low) * plot.height()
+        p.setPen(QPen(MUTED, 1, Qt.DashLine))  # 손익 0 기준선
+        p.drawLine(QPointF(plot.left(), zero), QPointF(plot.right(), zero))
+        p.setPen(MUTED)
+        box = QRectF(plot.left(), plot.bottom() + 6, plot.width(), line)
+        p.drawText(box, Qt.AlignLeft, "시작")
+        p.drawText(box, Qt.AlignRight, self.rows[-1].when[:16])
 
         p.setPen(QPen(LINE, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         for a, b in zip(points, points[1:]):
@@ -85,9 +87,9 @@ class AssetChart(QWidget):
         self._dot(p, points[-1])
         p.setPen(INK)
         p.drawText(QRectF(points[-1].x() + 10, points[-1].y() - line / 2, side + 10, line),
-                   Qt.AlignLeft | Qt.AlignVCenter, f"₩{self.rows[-1].total:,.0f}")
+                   Qt.AlignLeft | Qt.AlignVCenter, money(self.rows[-1].cumulative, True))
         if self.hover is not None:
-            self._tooltip(p, plot, points[self.hover], self.rows[self.hover])
+            self._tooltip(p, plot, points[self.hover], self.rows[self.hover - 1])
 
     def _dot(self, p, point):
         p.setPen(QPen(SURFACE, 2))
@@ -99,9 +101,10 @@ class AssetChart(QWidget):
         p.setPen(QPen(MUTED, 1))
         p.drawLine(QPointF(point.x(), plot.top()), QPointF(point.x(), plot.bottom()))
         self._dot(p, point)
-        lines = [row.when, *filter(None, (row.label, row.count)), f"총 자산 ₩{row.total:,.0f}"]
-        if row.percent is not None:
-            lines.append(f"{money(row.change, True)} (증거금 대비 {row.percent:+.2f}%)")
+        percent = "" if row.percent is None else f" (증거금 대비 {row.percent:+.2f}%)"
+        lines = [row.when, *filter(None, (row.label, row.count)),
+                 f"손익 {money(row.profit, True)}{percent}",
+                 f"누적 손익 {money(row.cumulative, True)}"]
         metrics = p.fontMetrics()
         width = max(metrics.horizontalAdvance(t) for t in lines) + 20
         height = metrics.lineSpacing() * (len(lines) + 1)
