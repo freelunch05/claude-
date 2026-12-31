@@ -139,6 +139,7 @@ class Window(QWidget):
         self.funds_timer.setSingleShot(True)
         self.funds_timer.timeout.connect(self.request_funds)
         self.micro_per_main = 3
+        self.auto_base = {}  # 종목 -> 자동 계산한 본주 레버리지
         self._build()
         tickers = self.settings.value("tickers") or DEFAULT_TICKERS
         for ticker in [tickers] if isinstance(tickers, str) else tickers:
@@ -220,17 +221,12 @@ class Window(QWidget):
         self.price_mode.addItems(["상대호가", "내 호가", "직접 입력"])
         self.price = money_box(0)
         self.base = QSpinBox()  # 증권사 표시처럼 정수
-        self.base.setRange(1, 50)
-        self.cme_margin = QSpinBox()  # 본주 1계약. 0이면 레버리지를 직접 입력
-        self.cme_margin.setRange(0, 999_999)
-        self.cme_margin.setPrefix("$")
-        self.cme_margin.setSpecialValueText("없음")
-        self.cme_margin.setKeyboardTracking(False)
+        self.base.setRange(0, 50)  # 0을 넣으면 자동으로 돌아간다
+        self.base.setToolTip("자동 계산값입니다. 직접 고치면 그 값을 쓰고, 0을 넣으면 자동으로 돌아갑니다.")
         self.base_notice = label("warning")
         base_row = QHBoxLayout()
         self.base_label = QLabel()
-        for w in (self.base_label, self.base, QLabel("CME 증거금"), self.cme_margin,
-                  self.base_notice):
+        for w in (self.base_label, self.base, self.base_notice):
             base_row.addWidget(w)
         base_row.addStretch()
         size_row = QHBoxLayout()
@@ -345,9 +341,8 @@ class Window(QWidget):
         self.show_history()
         for box in (self.main_qty, self.only_qty):
             box.valueChanged.connect(self.refresh)
+        self.base.setKeyboardTracking(False)
         self.base.valueChanged.connect(self.save_base)
-        self.cme_margin.valueChanged.connect(self.save_cme_margin)
-        self.base.lineEdit().returnPressed.connect(self.save_base)
         for box in (self.main_fee, self.micro_fee):
             box.valueChanged.connect(self.save_fees)
 
@@ -474,28 +469,21 @@ class Window(QWidget):
         self.status.setText(f"{time.strftime('%H:%M:%S')}  {text}")
 
     def base_of(self, ticker):
-        """종목의 본주 레버리지(정수). 입력한 적이 없으면 5배."""
-        return max(round(float(self.settings.value(f"{ticker}/base", 5))), 1)
-
-    def save_cme_margin(self, value):
-        self.settings.setValue(f"{self.ticker}/cme_margin", value)
-        self.refresh()
+        """본주 레버리지(정수): 직접 넣은 값, 자동 계산값, 5배 순으로 쓴다."""
+        return int(self.settings.value(f"{ticker}/leverage", 0)) or self.auto_base.get(ticker, 5)
 
     def update_base(self):
-        """CME 증거금이 있으면 본주 시세로 레버리지(정수)를 자동으로 맞춘다."""
-        margin, quote = self.cme_margin.value(), self.quotes.get(self.codes()[0])
-        self.base.setEnabled(not margin)
-        if not margin or not quote or not all(quote):
-            return
-        value = whole_leverage(sum(quote) / 2, margin)
-        if value != self.base.value() or not self.settings.contains(f"{self.ticker}/base"):
+        """종목의 CME 증거금과 본주 시세로 레버리지를 자동으로 맞춘다."""
+        margin, quote = CME_MARGIN.get(self.ticker), self.quotes.get(self.codes()[0])
+        if margin and quote and all(quote):
+            self.auto_base[self.ticker] = whole_leverage(sum(quote) / 2, margin)
+        if not self.base.hasFocus() or self.base.value() == 0:
             self.base.blockSignals(True)
-            self.base.setValue(value)
+            self.base.setValue(self.base_of(self.ticker))
             self.base.blockSignals(False)
-            self.settings.setValue(f"{self.ticker}/base", value)
 
     def save_base(self, *_):
-        self.settings.setValue(f"{self.ticker}/base", self.base.value())
+        self.settings.setValue(f"{self.ticker}/leverage", self.base.value())
         self.refresh()
 
     def save_fees(self, *_):
@@ -755,10 +743,6 @@ class Window(QWidget):
         self.base.blockSignals(True)
         self.base.setValue(self.base_of(ticker))
         self.base.blockSignals(False)
-        self.cme_margin.blockSignals(True)
-        self.cme_margin.setValue(int(self.settings.value(
-            f"{ticker}/cme_margin", CME_MARGIN.get(ticker, 0))))
-        self.cme_margin.blockSignals(False)
         found = {}
         for prefix, box in (("S", self.main_code), ("X", self.micro_code)):
             found[prefix] = self.broker.codes_for(prefix + ticker) if self.broker else []
@@ -854,11 +838,11 @@ class Window(QWidget):
         if self.micro_only:  # 틱 가치와 수수료가 마이크로 값인 한 다리 주문
             return Plan(
                 side, self.only_qty.value(), 0, self.order_price(side),
-                Decimal(self.base.value()), dec(self.micro_fee), Decimal(0), bid, ask,
+                Decimal(self.base_of(self.ticker)), dec(self.micro_fee), Decimal(0), bid, ask,
                 main_tick_value=Decimal("0.1"))
         return Plan(
             side, self.main_qty.value(), self.main_qty.value() * self.micro_per_main,
-            self.order_price(side), Decimal(self.base.value()), dec(self.main_fee),
+            self.order_price(side), Decimal(self.base_of(self.ticker)), dec(self.main_fee),
             dec(self.micro_fee), bid, ask)
 
     def positions(self):
@@ -910,8 +894,9 @@ class Window(QWidget):
         self.update_base()
         self.base_label.setText(f"{self.ticker} 본주 레버리지(배)")
         self.base_notice.setText(
-            "" if self.settings.contains(f"{self.ticker}/base")
-            else "CME 증거금이나 레버리지를 입력하고 Enter를 누르세요 (지금은 5배로 계산)")
+            "" if self.ticker in CME_MARGIN
+            or int(self.settings.value(f"{self.ticker}/leverage", 0))
+            else "자동 표시가 안 되는 종목입니다. 레버리지를 직접 입력하세요 (지금은 5배로 계산)")
         manual = self.price_mode.currentIndex() == MANUAL
         live = self.order_price(BUY)
         if not manual and live:  # 자동일 때는 현재 주문 가격을 보여준다
@@ -921,7 +906,7 @@ class Window(QWidget):
         self.release_btn.setVisible(manual)
         for book in self.books:
             book.mark(dec(self.price) if manual else None)
-        base = Decimal(self.base.value())
+        base = Decimal(self.base_of(self.ticker))
         for n in range(MAX_MICRO + 1):
             self.leverage_group.button(n).setText(
                 leverage_text(leverage_of(base, Decimal(n) / 10)) + f"\n마이크로 {n}")

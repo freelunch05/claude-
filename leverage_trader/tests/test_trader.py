@@ -149,16 +149,10 @@ def test_five_buttons_follow_each_tickers_leverage(window):
     def labels():
         return [b.text().split("배")[0] for b in w.leverage_group.buttons()[:5]]
 
-    w.cme_margin.setValue(0)  # CME 증거금이 없는 종목은 직접 입력
-    w.settings.remove("NVDA/base")
-    w.main_fee.setValue(2.5)
-    assert w.base_notice.text()  # 수수료만 바꿔서는 입력된 것으로 보지 않는다
     w.base.setValue(3)
     assert labels() == ["3", "약 2.5", "2", "약 1.6", "약 1.3"]
-    assert not w.base_notice.text()
     w.ticker_buttons["TSLA"].click()
     assert labels() == ["5", "약 4.1", "약 3.3", "약 2.7", "약 2.1"]
-    assert w.base_notice.text()
     w.ticker_buttons["NVDA"].click()
     assert labels()[0] == "3"
 
@@ -620,16 +614,23 @@ def test_whole_leverage_matches_article_and_legal_cap():
     assert whole_leverage(D("10"), 4683) == 1
 
 
-def test_leverage_follows_cme_margin_and_live_price(window):
+def test_leverage_is_automatic(window):
     w = window(kiwoom())
-    assert (w.cme_margin.value(), w.base.value(), w.base.isEnabled()) == (3575, 5, False)
-    w.cme_margin.setValue(6000)
+    assert w.base.value() == 5 and not w.base_notice.text()
+    w.on_quote("SNVDAH27", D("120.00"), D("120.02"))
     assert w.base.value() == 3 and w.leverage_group.button(0).text().startswith("3배")
-    w.on_quote("SNVDAH27", D("250.00"), D("250.02"))
+    w.base.setValue(4)  # 직접 고치면 시세가 바뀌어도 유지
+    w.on_quote("SNVDAH27", D("180.00"), D("180.02"))
     assert w.base.value() == 4
-    w.ticker_buttons["TSLA"].click()
-    assert w.cme_margin.value() == 7319
-    w.ticker_buttons["NVDA"].click()
-    assert w.cme_margin.value() == 6000  # 고친 값이 남는다
-    w.cme_margin.setValue(0)
-    assert w.base.isEnabled()
+    w.base.setValue(0)  # 0이면 다시 자동
+    assert w.base.value() == 5
+
+
+def test_unknown_ticker_asks_for_leverage(window):
+    w = window(kiwoom())
+    w.add_ticker("CRM")
+    w.broker.codes_for = lambda product: []
+    w.select_ticker("CRM")
+    assert w.base.value() == 5 and w.base_notice.text()
+    w.base.setValue(4)
+    assert w.base.value() == 4 and not w.base_notice.text()
