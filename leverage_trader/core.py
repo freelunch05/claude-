@@ -238,6 +238,19 @@ def traded_profit(before, fills):
     return total
 
 
+def kiwoom_profit(values, computed):
+    """키움이 통보한 실현손익$. 체결가로 계산한 값과 너무 다르면 None.
+
+    나눠 체결될 때 건별 값인지 누적값인지, 달러인지 센트인지 문서에 없어 계산값에 가장
+    가까운 해석을 고른다. 평균단가를 잡는 방식이 달라 생기는 차이는 키움 값을 따른다.
+    """
+    if not values:
+        return None
+    found = min((value / unit for value in (sum(values), values[-1]) for unit in (1, 100)),
+                key=lambda value: abs(value - computed))
+    return found if abs(found - computed) <= max(abs(computed) / 2, 20) else None
+
+
 def with_real_margin(positions, total, entered=None):
     """종목별 증거금을 채운다.
 

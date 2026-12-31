@@ -1,7 +1,7 @@
 """주문 창구: 연습용 SimBroker 와 키움 해외파생 OpenAPI-W 용 KiwoomBroker."""
 import random
 from datetime import date
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
@@ -27,6 +27,7 @@ class Order:
     kiwoom_fee: str = ""  # 통보받은 값 그대로
     fill_value: Decimal = Decimal(0)  # 체결가 x 수량의 합 (0이면 체결가 모름)
     whole_fee: Decimal | None = None  # 한 번에 전량 체결됐을 때의 주문 수수료
+    profits: list = field(default_factory=list)  # 체결 통보마다 받은 실현손익
     cancel_requested: bool = False
     market: bool = False  # 시장가. 이때 price는 주문 순간의 상대호가(참고값)
 
@@ -174,7 +175,8 @@ class KiwoomBroker(Broker):
     CHEJAN_CODE, CHEJAN_ORDER_NO, CHEJAN_QTY = 9001, 9203, 900
     CHEJAN_REMAIN, CHEJAN_FILL_QTY, CHEJAN_STATUS = 902, 911, 913
     CHEJAN_FILL_PRICE = 910
-    CHEJAN_FEE = 935  # 체결수수료로 알려진 번호. 단위와 누적 여부는 미확인
+    # 키움 개발가이드 8.4의 체결 수수료, 실현손익. 단위와 누적 여부는 적혀 있지 않다.
+    CHEJAN_FEE, CHEJAN_PROFIT = 935, 8018
 
     def __init__(self):
         super().__init__()
@@ -381,10 +383,11 @@ class KiwoomBroker(Broker):
             text(self.CHEJAN_CODE), text(self.CHEJAN_ORDER_NO),
             _int(text(self.CHEJAN_QTY)), _int(text(self.CHEJAN_REMAIN)),
             _int(text(self.CHEJAN_FILL_QTY)), text(self.CHEJAN_STATUS),
-            text(self.CHEJAN_FEE), text(self.CHEJAN_FILL_PRICE))
+            text(self.CHEJAN_FEE), text(self.CHEJAN_FILL_PRICE),
+            text(self.CHEJAN_PROFIT))
 
     def apply_chejan(self, code, number, qty, remain, fill_qty, status, fee="",
-                     fill_price=""):
+                     fill_price="", profit=""):
         order = self._match(code, number, qty)
         self.known_order_nos.add(number)
         if order is None:
@@ -402,6 +405,8 @@ class KiwoomBroker(Broker):
                 price = order.price  # 빈 값이거나 단위가 다른 값
             order.fill_value += price * added
             order.filled += added
+            if added and _decimal(profit):
+                order.profits.append(_decimal(profit))
         # 취소 후에도 미체결이 0이 되므로, 취소 요청 뒤에는 체결로 단정하지 않는다.
         if order.cancel_requested:
             order.status = f"취소 요청 (통보: {status or '-'}, 영웅문에서 확인)"

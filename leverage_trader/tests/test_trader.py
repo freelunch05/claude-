@@ -1025,3 +1025,40 @@ def test_names():
     assert [find_ticker(x) for x in ("엔비디아", "nvda", "없는회사")] == ["NVDA", "NVDA", ""]
     today = date(2026, 12, 31)
     assert [month_text(p, today) for p in ("H27", "Z27", "H28", "U26")] == ["3월", "27년 12월", "28년 3월", "9월"]
+
+
+def test_kiwoom_profit_reading():
+    from core import kiwoom_profit
+    assert kiwoom_profit([D("70")], D("70")) == 70
+    assert kiwoom_profit([D("7000")], D("70")) == 70  # 센트
+    assert kiwoom_profit([D("-10"), D("-20")], D("-30")) == -30  # 건별
+    assert kiwoom_profit([D("-10"), D("-30")], D("-30")) == -30  # 누적
+    assert kiwoom_profit([D("85")], D("70")) == 85  # 평균단가 방식 차이는 키움 값
+    assert kiwoom_profit([D("90000")], D("70")) is None and kiwoom_profit([], D("70")) is None
+
+
+@pytest.mark.parametrize("told, shown", [
+    (("105.00", "-31.50"), "+$68.54"), (("", ""), "+$65.04"), (("99999999", "-31.50"), "+$63.54")])
+def test_close_uses_profit_told_by_kiwoom(window, told, shown):
+    broker = kiwoom()
+    w = window(broker)
+    w.set_rate(1400)
+    funds(broker, 10000, margin="0.00")
+    w.side_buttons[BUY].click()
+    fill(w)
+    w.show_orders()
+    funds(broker, 9995)
+    w.balance.cellClicked.emit(0, 0)
+    w.on_quote("SNVDAH27", D("181.00"), D("181.02"))
+    w.price.setValue(181.01)
+    w.close_btn.click()
+    values = dict(zip(("SNVDAH27", "XNVDAH27"), told))
+    fids = {9203: "7", 902: "0", 913: "체결", 935: "", 910: "181.01"}
+    for number, (code, qty) in enumerate((("SNVDAH27", "1"), ("XNVDAH27", "3"))):
+        found = {**fids, 9001: code, 9203: f"9{number}", 900: qty, 911: qty, 8018: values[code]}
+        broker.ocx.dynamicCall = lambda _, fid, found=found: found[fid]
+        broker._on_chejan("0", 0, "")
+    del broker.ocx.dynamicCall
+    funds(broker, 10060, margin="0.00")
+    assert history_row(w)[4] == shown
+    assert ("체결가로 계산한 손익" in w.status.text()) == (shown != "+$68.54")

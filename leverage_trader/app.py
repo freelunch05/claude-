@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import (
 from broker import KiwoomBroker, Order, SimBroker
 from core import (
     BUY, SELL, Leg, Plan, Position, leverage_of, mark_price, opposite, traded_margin,
-    traded_profit, with_real_margin)
+    traded_profit, kiwoom_profit, with_real_margin)
 from chart import ProfitChart, money
 from contracts import month_choices, month_part, product_code, split_code
 from entry import EntryMargins
@@ -775,8 +775,7 @@ class Window(QWidget):
                 fills = [(o.tag[0], o.filled if o.side == BUY else -o.filled, o.average)
                          for o in filled]
                 new, old = traded_margin(before, after, fills)
-                profit += traded_profit(before, fills) - sum(
-                    o.filled * self.fees[o.tag[0]] for o in filled)
+                profit += sum(self.order_profit(o, before, f) for o, f in zip(filled, fills))
                 opened, closed = opened + new, closed + old
                 exact = exact and not (new and not after.exact or old and not before.exact)
         elif not past:
@@ -790,6 +789,15 @@ class Window(QWidget):
             datetime.now().isoformat(timespec="seconds"), account, text,
             krw, usd, rate, opened, closed, exact, profit))
         self.show_history()
+
+    def order_profit(self, order, before, fill):
+        """주문의 손익$. 키움이 통보한 실현손익을 쓰고, 없거나 이상하면 체결가로 계산한다."""
+        computed = traded_profit(before, [fill])
+        told = kiwoom_profit(order.profits, computed)
+        if told is None and (computed or order.profits) and not self.practice:
+            self.note("키움 실현손익이 " + ("계산과 크게 달라" if order.profits else "오지 않아")
+                      + " 체결가로 계산한 손익을 기록했습니다.")
+        return (computed if told is None else told) - order.filled * self.fees[order.tag[0]]
 
     def queue_trade_record(self):
         """주문 묶음이 끝나면 잠시 뒤 계좌를 다시 조회해 한 건으로 기록한다."""
