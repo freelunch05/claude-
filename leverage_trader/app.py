@@ -1,4 +1,5 @@
 """미국 주식선물 빠른 주문: 종목 선택 -> 레버리지 선택 -> 매수/매도 한 번."""
+import json
 import re
 import sys
 import threading
@@ -20,6 +21,7 @@ from broker import KiwoomBroker, Order, SimBroker
 from core import (
     BUY, SELL, Leg, Plan, Position, leverage_of, mark_price, opposite, traded_margin,
     traded_profit, kiwoom_profit, with_real_margin)
+from carry import BONDS, bond_cost, fetch_bonds, fetch_stock, live_stock
 from chart import ProfitChart, money
 from contracts import month_choices, month_part, product_code, split_code
 from entry import EntryMargins
@@ -138,6 +140,7 @@ def make_table(headers):
 
 class Window(QWidget):
     rate_found = pyqtSignal(object, str, str)
+    carry_found = pyqtSignal(object, object)  # (티커, 월물) 또는 "국채", 결과
 
     def __init__(self, settings=None):
         super().__init__()
@@ -168,6 +171,17 @@ class Window(QWidget):
         self.rate_timer = QTimer(self)
         self.rate_timer.timeout.connect(self.load_rate)
         self.rate_timer.start(3_600_000)
+        self.online = False  # start_feeds()를 부르기 전에는 인터넷 조회를 하지 않는다
+        self.carry, self.live_rates = {}, {}  # (티커, 월물) -> 이자 비용, 최근 실시간 값들
+        self.bond_days = json.loads(self.settings.value("bond_days", "{}"))
+        self.carry_busy = set()
+        self.carry_found.connect(self.on_carry)
+        self.carry_timer = QTimer(self)
+        self.carry_timer.timeout.connect(lambda: self.load_carry([self.ticker]))
+        self.carry_timer.start(30_000)
+        self.carry_all_timer = QTimer(self)
+        self.carry_all_timer.timeout.connect(self.load_all_carry)
+        self.carry_all_timer.start(1_800_000)
         self.held = None  # 키움이 알려준 잔고. 아직 못 받았으면 None
         self.counted = {}  # 주문 tag -> 위 잔고에 이미 들어간 체결 수량
         self.held_codes = []  # 잔고에 있는 종목코드
@@ -318,10 +332,13 @@ class Window(QWidget):
             figures.addWidget(big, 1, column)
             figures.addWidget(sub, 2, column)
             figures.setColumnStretch(column, 1)
+        self.carry_line = label("caption")
+        self.carry_line.setWordWrap(True)
         self.problems = label("warning")
         figure_box = QGroupBox("익스포저")
         figure_layout = QVBoxLayout(figure_box)
         figure_layout.addLayout(figures)
+        figure_layout.addWidget(self.carry_line)
         figure_layout.addWidget(self.problems)
 
         # 4. 주문
@@ -371,6 +388,7 @@ class Window(QWidget):
         tabs.addTab(order_page, "주문")
         tabs.addTab(self._build_trades(), "거래 내역")
         tabs.addTab(self._build_assets(), "손익")
+        tabs.addTab(self._build_carry(), "이자 비용")
         outer.addWidget(tabs, 1)
         outer.addWidget(self.status)
         page_columns = QHBoxLayout(order_page)
@@ -425,7 +443,8 @@ class Window(QWidget):
         self.books_panel.setFixedWidth(round(280 * scale))
         for book in self.books:
             book.set_row_height(round(27 * scale))
-        for table in (self.balance, self.table, self.trade_table, self.history_table):
+        for table in (self.balance, self.table, self.trade_table, self.history_table,
+                      self.carry_table):
             table.verticalHeader().setDefaultSectionSize(round(34 * scale))
         for button in self.side_buttons.values():
             button.setFixedHeight(round(84 * scale))
@@ -571,6 +590,22 @@ class Window(QWidget):
         layout.addWidget(self.history_table, 1)
         return page
 
+    def _build_carry(self):
+        self.carry_table = make_table(
+            ["종목", "현물 가격", "선물 가격", "기준", "만기까지", "연 이자 비용", "레버리지",
+             "증거금 대비 연 이자", "검증"])
+        info = label("caption", "매수 기준입니다. +는 내는 이자, -는 받는 이자이고 매도는 반대입니다. "
+                     "가격이 그대로일 때의 값이며, 가격이 움직인 손익은 들어 있지 않습니다.\n"
+                     "국채는 앞이 단기금리로 구한 보수적인 값, 뒤가 선물 만기에 실제로 인도되는 국채의 재무부 "
+                     "마감가와 비교한 최근 5거래일 평균입니다.")
+        info.setWordWrap(True)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 6, 0, 0)
+        layout.addWidget(info)
+        layout.addWidget(self.carry_table, 1)
+        return page
+
     def note(self, text):
         self.status.setText(f"{time.strftime('%H:%M:%S')}  {readable(text)}")
 
@@ -613,6 +648,107 @@ class Window(QWidget):
         self.show_funds()
         if first:  # 계좌 금액이 환율보다 먼저 왔으면 이제 기록한다
             self.record_assets()
+
+    def start_feeds(self):
+        self.online = True
+        self.load_rate()
+        self.load_all_carry()
+
+    def carry_key(self, ticker):
+        """이자 비용을 볼 월물. 보고 있는 종목은 고른 월물, 나머지는 마지막에 본 월물."""
+        code = (self.codes()[0] or self.codes()[1] if ticker == self.ticker
+                else self.settings.value(f"{ticker}/S", ""))
+        part = month_part(code, ticker) if code else ""
+        if not month_text(part):
+            part = month_part(self.codes()[0], self.ticker) if self.codes()[0] else ""
+        return (ticker, part) if month_text(part) else None
+
+    def load_all_carry(self):
+        self.load_carry(list(self.ticker_buttons))
+        if self.online and "국채" not in self.carry_busy:
+            self.carry_busy.add("국채")
+            days = dict(self.bond_days)
+            threading.Thread(target=lambda: self.carry_found.emit("국채", fetch_bonds(days)),
+                             daemon=True).start()
+
+    def load_carry(self, tickers):
+        """현물과 선물 가격을 뒤에서 받아 이자 비용을 구한다."""
+        keys = [key for key in map(self.carry_key, tickers) if key and key not in self.carry_busy]
+        if not self.online or not keys:
+            return
+        self.carry_busy.update(keys)
+
+        def work():
+            for key in keys:
+                self.carry_found.emit(key, fetch_stock(*key))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_carry(self, key, found):
+        self.carry_busy.discard(key)
+        if key == "국채":
+            self.bond_days = found
+            self.settings.setValue("bond_days", json.dumps(found))
+        elif found:
+            cost, spot = found
+            if key == self.carry_key(self.ticker) and not self.practice:
+                quotes = [(name, self.quotes[code]) for name, code in
+                          zip(("본주", "마이크로"), self.codes()) if all(self.quotes.get(code, (0,)))]
+                live = live_stock(cost, spot, quotes, time.time(), key[1])
+                if live is not cost:  # 호가가 한 틱씩 움직이는 흔들림은 최근 값의 중간으로 줄인다
+                    rates = self.live_rates.setdefault(key, [])
+                    rates.append(live.rate)
+                    del rates[:-9]
+                    cost = replace(live, rate=sorted(rates)[len(rates) // 2])
+            if cost:
+                self.carry[key] = cost
+        self.show_carry()
+
+    def show_carry(self):
+        def spread(value, safe, digits):
+            if safe is None:
+                return f"{value:+.{digits}f}%"
+            low, high = sorted((safe, value), reverse=True)
+            return f"{low:+.{digits}f} ~ {high:+.{digits}f}%"
+
+        rows = []
+        for ticker in self.ticker_buttons:
+            key = self.carry_key(ticker)
+            cost = self.carry.get(key)
+            if cost:
+                rows.append((contract_name(*key), cost, Decimal(self.base_of(ticker))))
+        for bond in BONDS:
+            cost = bond_cost(bond, self.bond_days)
+            if cost:
+                month = int(self.bond_days[max(self.bond_days)]["first"][5:7])
+                rows.append((f"{bond.name}-{month}월", cost,
+                             Decimal(cost.future * 1000 / bond.margin)))
+        self.carry_table.setRowCount(len(rows))
+        for row, (name, cost, leverage) in enumerate(rows):
+            times, safe = float(leverage), cost.safe
+            cells = (name, f"${cost.spot:,.2f}" + (f" ({cost.detail})" if cost.detail else ""),
+                     f"${cost.future:,.2f}", cost.when, f"{cost.days}일",
+                     spread(cost.rate, safe, 1),
+                     f"약 {times:.0f}배",
+                     spread(cost.rate * times, None if safe is None else safe * times, 0),
+                     cost.check)
+            for column, value in enumerate(cells):
+                item = QTableWidgetItem(value)
+                if column in (5, 7):  # 내는 이자는 손실 색, 받는 이자는 이익 색
+                    item.setForeground(LOSS if cost.rate > 0 else GAIN)
+                self.carry_table.setItem(row, column, item)
+        self.show_carry_line()
+
+    def show_carry_line(self):
+        """고른 레버리지(본주 + 마이크로)로 매수할 때의 이자 비용."""
+        cost = self.carry.get(self.carry_key(self.ticker))
+        self.carry_line.setVisible(bool(cost))
+        if cost:
+            whole = cost.rate * float(self.plan(BUY).leverage)
+            self.carry_line.setText(
+                f"연 이자 비용 {cost.rate:+.1f}%  →  증거금 대비 연 {whole:+.1f}%  (매수 기준, 매도는 반대)\n"
+                f"현물 ${cost.spot:,.2f} · 선물 ${cost.future:,.2f} · 만기 {cost.days}일 · {cost.when}"
+                + ("" if cost.ok else " · 두 값이 달라 참고만"))
 
     def detect_usd_unit(self):
         """키움 달러 금액이 센트 단위 정수로 왔는지 판단한다.
@@ -1017,6 +1153,8 @@ class Window(QWidget):
             for prefix, code in zip("SX", codes):
                 self.settings.setValue(f"{self.ticker}/{prefix}", code)
             self.watch()
+        self.load_carry([self.ticker])
+        self.show_carry()
         self.refresh()
 
     def watch(self):
@@ -1243,6 +1381,7 @@ class Window(QWidget):
         self.sub_leverage.setText(
             f"{legs}\n"
             f"전체 증거금 약 ${p.margin:,.0f} 기준")
+        self.show_carry_line()
         self.big_exposure.setText(f"${p.net_exposure:,.0f}")
         parts = (f"마이크로 ${p.main_exposure:,.0f}" if self.micro_only else
                  f"본주 ${p.main_exposure:,.0f} − 마이크로 ${p.micro_exposure:,.0f}")
@@ -1415,5 +1554,5 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     window = Window()
     window.showMaximized()
-    window.load_rate()
+    window.start_feeds()
     sys.exit(app.exec_())

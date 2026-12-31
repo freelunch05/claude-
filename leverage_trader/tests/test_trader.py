@@ -1072,3 +1072,96 @@ def test_close_uses_profit_told_by_kiwoom(window, told, shown):
     funds(broker, 10060, margin="0.00")
     assert history_row(w)[4] == shown
     assert ("체결가로 계산한 손익" in w.status.text()) == (shown != "+$68.54")
+
+
+def minute(hour, minutes, second=0):
+    from datetime import datetime, timezone
+    return int(datetime(2026, 12, 31, hour, minutes, second, tzinfo=timezone.utc).timestamp())
+
+
+def test_stock_cost_uses_spot_of_the_same_minute():
+    from carry import annual, compare_stock, expiry
+    from datetime import datetime, timezone
+    assert datetime.fromtimestamp(expiry("H27"), timezone.utc).date().isoformat() == "2027-03-19"
+    bars = {minute(20, 4): 134.61, minute(18, 20): 134.26, minute(21, 0): 150.0}
+    main = {"regularMarketTime": minute(18, 20, 24), "regularMarketPrice": 135.37}
+    micro = {"regularMarketTime": minute(20, 4, 42), "regularMarketPrice": 135.75}
+    cost = compare_stock("H27", {}, bars, [("본주", main), ("마이크로", micro)])
+    assert (cost.spot, cost.future, cost.ok, round(cost.rate, 1)) == (134.61, 135.75, True, 3.9)
+    assert round(annual(101, 100, expiry("H27") - 73 * 86400, "H27"), 6) == 5  # 1% x 5
+    far = {"regularMarketTime": minute(20, 4), "regularMarketPrice": 140.0}
+    assert not compare_stock("H27", {}, bars, [("본주", main), ("마이크로", far)]).ok
+    late = {"regularMarketTime": minute(19, 0), "regularMarketPrice": 135.0}
+    assert compare_stock("H27", {}, bars, [("본주", late)]) is None  # 같은 시각의 현물이 없다
+
+
+def test_live_cost_needs_prices_of_the_same_moment():
+    from carry import Cost, live_stock
+    quotes = [("본주", (D("136.00"), D("136.10"))), ("마이크로", (D("136.00"), D("136.12")))]
+    old, now = Cost(1, 1, "", 78, 4.0, ""), minute(20, 10)
+    assert live_stock(old, (135.0, now - 11), quotes, now, "H27") is old
+    live = live_stock(old, (135.0, now - 5), quotes, now, "H27")
+    assert live.when == "실시간" and live.ok and 3.5 < live.rate < 4
+    assert not live_stock(old, (125.0, now), quotes, now, "H27").ok
+
+
+def test_spot_and_future_cannot_be_mixed_up(monkeypatch):
+    import carry
+    page = '{"chart":{"result":[{"meta":{"instrumentType":"FUTURE"}}]}}'
+    monkeypatch.setattr(carry, "http", lambda *_: page)
+    assert carry.fetch_stock("NVDA", "H27") is None
+
+
+def test_bond_cost_recovers_a_known_financing_rate():
+    from datetime import date
+    from carry import accrued, bond_yield, cheapest, conversion_factor, delivery_month
+    first, maturity = date(2027, 3, 1), date(2047, 3, 15)
+    assert conversion_factor(0.06, maturity, first) == 1
+    assert conversion_factor(0.04, maturity, first) == pytest.approx(
+        bond_price(0.04, 0.06, 40), abs=1e-4)
+    assert bond_yield(0.05, date(2046, 12, 31), 100, date(2026, 12, 31)) == pytest.approx(5)
+    # 연 4%로 돈을 빌려 산 국채를 만기에 인도하면 본전인 선물 가격 -> 숨은 금리 4%
+    on, settle, last, price = date(2026, 12, 29), date(2026, 12, 30), date(2027, 3, 31), 90.0
+    paid, coupon_day = price + accrued(0.05, maturity, settle), date(2027, 3, 15)
+    owed = paid * (1 + 0.04 * (last - settle).days / 365)
+    owed -= 2.5 * (1 + 0.04 * (last - coupon_day).days / 365)
+    future = (owed - accrued(0.05, maturity, last)) / conversion_factor(0.05, maturity, first)
+    dear = (0.05, date(2048, 3, 15), 99.0)  # 비싼 국채는 고르지 않는다
+    outside = (0.05, date(2056, 3, 15), 50.0)  # 인도할 수 없는 국채
+    repo, _, chosen, *_ = cheapest([dear, outside, (0.05, maturity, price)], future, first, on, 180, 300)
+    assert chosen == maturity and repo == pytest.approx(4)
+    assert delivery_month(date(2026, 12, 31)) == first
+    assert delivery_month(date(2027, 2, 25)) == date(2027, 6, 1)
+
+
+def bond_price(coupon, rate, periods):
+    v = 1 / (1 + rate / 2)
+    return sum(coupon / 2 * v ** i for i in range(1, periods + 1)) + v ** periods
+
+
+def test_bond_prices_are_closing_ones_and_cross_checked():
+    from datetime import date
+    from carry import bond_day, parse_prices
+    row = "<tr>" + "<td>{}</td>" * 8 + "</tr>"
+    page = (row.format("A", "MARKET BASED BOND", "5.375%", "11/15/2056", "", "98.6", "98.59", "98.5625")
+            + row.format("B", "MARKET BASED BOND", "5%", "05/15/2045", "", "94", "93", "0.000000")
+            + row.format("C", "MARKET BASED NOTE", "5%", "05/15/2030", "", "94", "93", "94"))
+    assert parse_prices(page) == [(0.05375, date(2056, 11, 15), 98.5625)]
+    with pytest.raises(ValueError, match="다르다"):  # 다른 출처와 어긋나면 쓰지 않는다
+        bond_day(parse_prices(page), date(2026, 12, 30), 5.60, (4.46, 5.47), {}, date(2027, 3, 1))
+
+
+def test_carry_is_shown_with_leverage(window):
+    from carry import Cost
+    w = window(kiwoom())
+    w.on_carry(("NVDA", "H27"), (Cost(134.61, 135.75, "12-31 20:04", 78, 4.0, "본주 4.0%"), (0, 0)))
+    day = {"check": [5.47, 5.47, 5.47], "bill": 4.46, "first": "2027-03-01",
+           "ZB": [-2.4, 70.47, 105.28, 90, 3.0, "2045-11-15", 3.1, 5.5, 0.6675],
+           "UB": [-1.5, 78.97, 106.38, 90, 4.0, "2052-11-15", 4.0, 5.5, 0.7405]}
+    w.on_carry("국채", {"2026-12-28": day, "2026-12-29": day, "2026-12-30": day})
+    table = [[w.carry_table.item(r, c).text() for c in range(9)] for r in range(3)]
+    assert table[0][0] == "엔비디아-3월" and table[0][5:8] == ["+4.0%", "약 5배", "+20%"]
+    assert table[2][0] == "미국채 울트라-3월" and table[2][5:8] == ["-1.0 ~ -1.5%", "약 21배", "-21 ~ -31%"]
+    assert table[1][1] == "$105.57 (3% 2045년 11월 만기, 실제 $70.47)"
+    assert "증거금 대비 연 +10.8%" in w.carry_line.text()  # 4% x 2.69배
+    assert window(kiwoom()).bond_days  # 다시 켜도 남는다
