@@ -98,7 +98,7 @@ def test_fill_and_cancel_tracking():
     assert (o.filled, o.done) == (1, True)
 
 
-CODES = {"SNVDA": "SNVDAH27;SNVDAM27", "XNVDA": "XNVDAH27",
+CODES = {"SNVDA": "SNVDAH27;SNVDAM27", "XNVDA": "XNVDAH27;XNVDAM27",
          "STSLA": "STSLAH27", "XTSLA": "XTSLAH27"}
 
 
@@ -175,7 +175,7 @@ def test_micro_only_sends_one_micro_order(window):
     (call,) = broker.ocx.calls
     assert call[1][3:7] == [2, "XNVDAH27", 4, "180.02"]
     fill(w)
-    assert balance(w)[0][:4] == ["NVDA", "매수", "+0", "+4"]
+    assert balance(w)[0][:4] == ["NVDA H27", "매수", "+0", "+4"]
     assert balance(w)[0][5:] == ["5.00배", "$9.92"]
 
 
@@ -214,10 +214,10 @@ def test_balance_groups_both_legs(window):
     w.side_buttons[BUY].click()
     assert balance(w) == []
     fill(w, w.active[0])
-    assert balance(w)[0][:4] == ["NVDA", "매수", "+1", "+0"]
+    assert balance(w)[0][:4] == ["NVDA H27", "매수", "+1", "+0"]
     assert balance(w)[0][5] == "5.00배" and w.warning.text()
     fill(w)
-    assert balance(w) == [["NVDA", "매수", "+1", "-3", "+12,600달러 (+70주)",
+    assert balance(w) == [["NVDA H27", "매수", "+1", "-3", "+12,600달러 (+70주)",
                            "2.69배", "$12.52"]]
     assert not w.warning.text()
 
@@ -229,12 +229,62 @@ def test_balance_groups_both_legs(window):
     w.side_buttons[SELL].click()
     fill(w)
     assert [row[:4] for row in balance(w)] == [
-        ["NVDA", "매수", "+1", "-3"], ["TSLA", "매도", "-1", "+3"]]
+        ["NVDA H27", "매수", "+1", "-3"], ["TSLA H27", "매도", "-1", "+3"]]
 
     # 반대 버튼으로 청산하면 잔고에서 사라진다.
     w.side_buttons[BUY].click()
     fill(w)
-    assert [row[0] for row in balance(w)] == ["NVDA"]
+    assert [row[0] for row in balance(w)] == ["NVDA H27"]
+
+
+def test_choosing_month_switches_both_codes_and_splits_balance(window):
+    broker = kiwoom()
+    w = window(broker)
+    assert [w.month.itemText(i) for i in range(w.month.count())] == [
+        "2027년 3월 (H27)", "2027년 6월 (M27)"]
+    w.side_buttons[BUY].click()
+    fill(w)
+
+    w.month.setCurrentIndex(1)
+    w.month.activated.emit(1)
+    assert w.codes() == ("SNVDAM27", "XNVDAM27")
+    assert not w.side_buttons[SELL].isEnabled()  # 새 월물 시세를 기다린다
+    w.on_quote("SNVDAM27", D("181.00"), D("181.02"))
+    w.side_buttons[SELL].click()
+    fill(w)
+    # 다른 월물의 반대 주문은 청산이 아니다.
+    assert [row[:4] for row in balance(w)] == [
+        ["NVDA H27", "매수", "+1", "-3"], ["NVDA M27", "매도", "-1", "+3"]]
+
+    w.micro_code.setEditText("XNVDAH27")
+    w.subscribe()
+    assert w.month.currentIndex() == -1
+
+
+def test_month_choices():
+    from contracts import month_choices
+    assert month_choices(["SNVDAZ26", "SNVDAF27", "SNVDAX26"],
+                         ["XNVDAX26", "XNVDAZ26"], "NVDA") == [
+        ("2026년 11월 (X26)", "SNVDAX26", "XNVDAX26"),
+        ("2026년 12월 (Z26)", "SNVDAZ26", "XNVDAZ26"),
+        ("2027년 1월 (F27) - 마이크로 없음", "SNVDAF27", "")]
+
+
+def test_order_book_from_kiwoom_and_price_click(window):
+    broker = kiwoom()
+    w = window(broker)
+    values = {41: "-180.01", 42: "-180.02", 61: "7", 62: "12",
+              51: "+179.99", 52: "+179.98", 71: "5", 72: "9"}
+    broker.ocx.dynamicCall = lambda name, *args: values.get(args[-1], "")
+    broker._on_real("SNVDAH27", "해외선물호가", "")
+    book = w.books[0]
+    rows = [[book.item(r, c).text() for c in range(3)] for r in range(3, 7)]
+    assert rows == [["12", "180.02", ""], ["7", "180.01", ""],
+                    ["", "179.99", "5"], ["", "179.98", "9"]]
+    assert w.books[1].prices == [None] * 10
+    book.cellClicked.emit(6, 1)
+    assert w.order_price(BUY) == w.order_price(SELL) == D("179.98")
+    assert not w.active  # 가격만 들어가고 주문은 나가지 않는다
 
 
 def test_balance_survives_reconnect(window):
@@ -247,7 +297,7 @@ def test_balance_survives_reconnect(window):
     broker.codes_for = lambda product: CODES[product].split(";")
     w.attach(broker)
     w.on_connected(["ACC"])
-    assert balance(w)[0][:4] == ["NVDA", "매수", "+1", "-3"]
+    assert balance(w)[0][:4] == ["NVDA H27", "매수", "+1", "-3"]
 
 
 def test_micro_not_sent_when_main_fails(window):
@@ -323,7 +373,7 @@ def test_kiwoom_funds_recorded_only_after_verification(window):
     fill(w)
     w.show_orders()
     funds(broker, "9995.04")
-    assert w.history.items[-1].label == "NVDA 본주 매수 1 / 마이크로 매도 3"
+    assert w.history.items[-1].label == "NVDA H27 본주 매수 1 / 마이크로 매도 3"
     assert len(w.history.items) == 2
     assert len(w.chart.rows) == 2 and w.chart.rows[-1].total == 14_993_056
     assert w.history_table.item(0, 3).text() == "-6,944"
@@ -372,7 +422,7 @@ def test_trade_history_is_kept_after_restart(window):
     assert w.trade_table.rowCount() == 0  # 두 주문이 모두 끝나야 한 건
     broker.apply_chejan(micro.code, "2", 3, 0, 3, "체결", "1.50")
     row = [w.trade_table.item(0, c).text() for c in range(1, 8)]
-    assert row == ["NVDA", "매수", "+1", "-3", "$180.01", "$3.00", "키움 체결값"]
+    assert row == ["NVDA H27", "매수", "+1", "-3", "$180.01", "$3.00", "키움 체결값"]
     assert (w.main_fee.value(), w.micro_fee.value()) == (1.5, 0.5)
     assert w.big_cost.text() == "$8.60"  # 수수료 6.00 + 스프레드 2.60
     assert window(kiwoom()).trade_table.rowCount() == 1
@@ -416,3 +466,42 @@ def test_unclear_fee_does_not_change_setting(window, events):
         broker.apply_chejan("XNVDAH27", "1", 3, remain, filled, "체결", fee)
     assert w.micro_fee.value() == 0.99
     assert w.trade_table.item(0, 6).text() == "$2.97"
+
+
+def test_each_order_row_has_state_and_its_own_cancel(window):
+    broker = kiwoom()
+    w = window(broker)
+    w.side_buttons[BUY].click()
+    main, micro = w.active
+
+    def state(row):
+        return w.table.item(row, 4).text()
+
+    assert (state(0), state(1)) == ("미체결", "미체결")
+    broker.apply_chejan(main.code, "11", 1, 0, 1, "체결")
+    broker.apply_chejan(micro.code, "22", 3, 2, 1, "체결")
+    assert (state(0), state(1)) == ("체결", "일부 체결 1/3")
+    assert w.table.cellWidget(0, 5) is None
+
+    broker.ocx.calls.clear()
+    w.table.cellWidget(1, 5).click()
+    (call,) = broker.ocx.calls  # 누른 주문 하나만 남은 수량만큼 취소
+    assert (call[1][3], call[1][4], call[1][5], call[1][9]) == (3, micro.code, 2, "22")
+    assert w.table.cellWidget(1, 5).text() == "다시 취소"
+    broker.apply_chejan(micro.code, "22", 3, 0, 1, "확인")
+    assert w.table.cellWidget(1, 5) is None
+    assert "1/3 체결" in state(1)
+    assert w.side_buttons[BUY].isEnabled()
+
+
+def test_practice_cancel_button(window):
+    w = window(kiwoom())
+    w.connect_broker()
+    w.broker.step()
+    w.price_mode.setCurrentIndex(app_module.JOIN)
+    w.side_buttons[BUY].click()
+    w.table.cellWidget(1, 5).click()
+    qt.processEvents()
+    assert w.table.item(0, 4).text() == "미체결"
+    assert w.table.item(1, 4).text() == "취소"
+    assert not w.active[0].done

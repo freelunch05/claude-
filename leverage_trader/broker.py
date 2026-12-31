@@ -1,10 +1,12 @@
 """주문 창구: 연습용 SimBroker 와 키움 해외파생 OpenAPI-W 용 KiwoomBroker."""
 import random
+from datetime import date
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 
+from contracts import MONTHS
 from core import BUY
 
 
@@ -17,6 +19,7 @@ class Order:
     qty: int
     price: Decimal
     ticker: str = ""
+    month: str = ""  # 월물 (예: H27)
     order_no: str = ""
     filled: int = 0
     status: str = "전송"
@@ -30,6 +33,7 @@ class Broker(QObject):
     connected = pyqtSignal(list)  # 계좌 목록
     disconnected = pyqtSignal(str)
     quote = pyqtSignal(str, object, object)  # 종목코드, 매수1호가, 매도1호가
+    depth = pyqtSignal(str, list, list)  # 종목코드, 매도/매수 [(가격, 잔량)] 1호가부터
     order_changed = pyqtSignal(object)
     message = pyqtSignal(str)
     # 계좌, 통화(KRW/USD), {"deposit", "margin", "maintenance", "available"} (못 찾은 값은 None)
@@ -60,7 +64,11 @@ class SimBroker(Broker):
         self.timer.stop()
 
     def codes_for(self, product):
-        return [product + "-SIM"]
+        today = date.today()  # 다가오는 분기 월물 3개
+        months = [(today.year + (today.month + i - 1) // 12, (today.month + i - 1) % 12)
+                  for i in range(1, 12)]
+        quarters = [(y, m) for y, m in months if m % 3 == 2][:3]
+        return [f"{product}{MONTHS[m]}{y % 100:02d}" for y, m in quarters]
 
     def subscribe(self, codes):
         self.codes = codes
@@ -74,6 +82,9 @@ class SimBroker(Broker):
         bid, ask = self.book
         for code in self.codes:
             self.quote.emit(code, bid, ask)
+            self.depth.emit(code, *(
+                [(price + sign * Decimal(i) / 100, random.randint(1, 80))
+                 for i in range(5)] for price, sign in ((ask, 1), (bid, -1))))
         for order in list(self.orders.values()):
             if order.done:
                 continue
@@ -141,7 +152,8 @@ class KiwoomBroker(Broker):
         "maintenance": ("유지증거금",),
         "available": ("주문가능금액", "주문가능금", "주문가능현금"),
     }
-    FID_ASK1, FID_BID1 = 41, 51
+    # 1~5호가는 번호가 이어진다: 가격 41~45 / 51~55, 잔량 61~65 / 71~75
+    FID_ASK1, FID_BID1, FID_ASK_QTY1, FID_BID_QTY1 = 41, 51, 61, 71
     CHEJAN_CODE, CHEJAN_ORDER_NO, CHEJAN_QTY = 9001, 9203, 900
     CHEJAN_REMAIN, CHEJAN_FILL_QTY, CHEJAN_STATUS = 902, 911, 913
     CHEJAN_FEE = 935  # 체결수수료로 알려진 번호. 단위와 누적 여부는 미확인
@@ -193,18 +205,23 @@ class KiwoomBroker(Broker):
 
     def _on_real(self, code, _real_type, _data):
         def price(fid):
-            raw = self.ocx.dynamicCall(
-                "GetCommRealData(QString, int)", _real_type, fid)
-            try:  # 부호는 전일 대비 등락 표시라 떼어 낸다.
-                return abs(Decimal(str(raw).strip()))
-            except InvalidOperation:
-                return None
+            value = _decimal(str(self.ocx.dynamicCall(
+                "GetCommRealData(QString, int)", _real_type, fid)).strip())
+            return value and abs(value)  # 부호는 전일 대비 등락 표시라 떼어 낸다.
+
+        def levels(price_fid, qty_fid):
+            found = [(price(price_fid + i), int(price(qty_fid + i) or 0))
+                     for i in range(5)]
+            return [level for level in found if level[0]]
 
         if str(_real_type).strip() != "해외선물호가":
             return
         bid, ask = price(self.FID_BID1), price(self.FID_ASK1)
         if bid and ask:
             self.quote.emit(str(code).strip(), bid, ask)
+            self.depth.emit(str(code).strip(),
+                            levels(self.FID_ASK1, self.FID_ASK_QTY1),
+                            levels(self.FID_BID1, self.FID_BID_QTY1))
 
     def _send(self, order, kind, qty, price, original):
         args = [order.tag, "2001", order.account, kind, order.code, qty,
