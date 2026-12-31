@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 
 from contracts import MONTHS
-from core import BUY
+from core import BUY, Leg
 
 
 @dataclass
@@ -25,8 +25,14 @@ class Order:
     status: str = "전송"
     done: bool = False
     kiwoom_fee: str = ""  # 통보받은 값 그대로
+    fill_value: Decimal = Decimal(0)  # 체결가 x 수량의 합 (0이면 체결가 모름)
     whole_fee: Decimal | None = None  # 한 번에 전량 체결됐을 때의 주문 수수료
     cancel_requested: bool = False
+
+    @property
+    def average(self):
+        """평균 체결가. 체결가를 받지 못했으면 주문가격."""
+        return self.fill_value / self.filled if self.fill_value else self.price
 
 
 class Broker(QObject):
@@ -52,7 +58,7 @@ class SimBroker(Broker):
         self.mid = Decimal("180.00")
         self.codes = []
         self.cash = Decimal(10000)
-        self.held = {}  # 종목코드 -> [순계약, 평균단가, 1달러당 주식 수]
+        self.held = {}  # 종목코드 -> Leg
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.step)
 
@@ -96,22 +102,13 @@ class SimBroker(Broker):
     def _settle(self, order):
         """연습 계좌의 실현손익과 수수료를 달러 예수금에 반영한다."""
         shares, fee = (100, "1.99") if order.tag[0] == "M" else (10, "0.99")
-        self.cash -= Decimal(fee) * order.qty
-        qty, average, _ = self.held.get(order.code, (0, Decimal(0), shares))
-        signed = order.qty if order.side == BUY else -order.qty
-        closing = min(abs(qty), abs(signed)) if qty * signed < 0 else 0
-        if closing:
-            direction = 1 if qty > 0 else -1
-            self.cash += (order.price - average) * closing * shares * direction
-        new = qty + signed
-        if not closing:
-            average = (average * abs(qty) + order.price * abs(signed)) / abs(new)
-        elif abs(signed) > abs(qty):
-            average = order.price
-        self.held[order.code] = (new, average, shares)
+        leg, realized = self.held.get(order.code, Leg(shares)).fill(
+            order.qty if order.side == BUY else -order.qty, order.price)
+        self.held[order.code] = leg
+        self.cash += realized - Decimal(fee) * order.qty
 
     def request_funds(self, account):
-        gross = sum(abs(q) * price * shares for q, price, shares in self.held.values()) + Decimal(0)
+        gross = sum((leg.notional for leg in self.held.values()), Decimal(0))
         zero = Decimal(0)
         self.funds.emit(account, "KRW", {
             "deposit": Decimal(10_000_000), "margin": zero, "maintenance": zero,
@@ -156,6 +153,7 @@ class KiwoomBroker(Broker):
     FID_ASK1, FID_BID1, FID_ASK_QTY1, FID_BID_QTY1 = 41, 51, 61, 71
     CHEJAN_CODE, CHEJAN_ORDER_NO, CHEJAN_QTY = 9001, 9203, 900
     CHEJAN_REMAIN, CHEJAN_FILL_QTY, CHEJAN_STATUS = 902, 911, 913
+    CHEJAN_FILL_PRICE = 910
     CHEJAN_FEE = 935  # 체결수수료로 알려진 번호. 단위와 누적 여부는 미확인
 
     def __init__(self):
@@ -310,9 +308,10 @@ class KiwoomBroker(Broker):
             text(self.CHEJAN_CODE), text(self.CHEJAN_ORDER_NO),
             _int(text(self.CHEJAN_QTY)), _int(text(self.CHEJAN_REMAIN)),
             _int(text(self.CHEJAN_FILL_QTY)), text(self.CHEJAN_STATUS),
-            text(self.CHEJAN_FEE))
+            text(self.CHEJAN_FEE), text(self.CHEJAN_FILL_PRICE))
 
-    def apply_chejan(self, code, number, qty, remain, fill_qty, status, fee=""):
+    def apply_chejan(self, code, number, qty, remain, fill_qty, status, fee="",
+                     fill_price=""):
         order = self._match(code, number, qty)
         self.known_order_nos.add(number)
         if order is None:
@@ -324,7 +323,12 @@ class KiwoomBroker(Broker):
             if not order.filled and fill_qty == order.qty and remain == 0:
                 order.whole_fee = _decimal(fee)
         if fill_qty and remain is not None and not order.cancel_requested:
-            order.filled = max(order.filled, order.qty - remain)
+            added = max(order.qty - remain - order.filled, 0)
+            price = abs(_decimal(fill_price) or Decimal(0))
+            if abs(price - order.price) > order.price / 10:
+                price = order.price  # 빈 값이거나 단위가 다른 값
+            order.fill_value += price * added
+            order.filled += added
         # 취소 후에도 미체결이 0이 되므로, 취소 요청 뒤에는 체결로 단정하지 않는다.
         if order.cancel_requested:
             order.status = f"취소 요청 (통보: {status or '-'}, 영웅문에서 확인)"

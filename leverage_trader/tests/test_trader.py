@@ -175,8 +175,8 @@ def test_micro_only_sends_one_micro_order(window):
     (call,) = broker.ocx.calls
     assert call[1][3:7] == [2, "XNVDAH27", 4, "180.02"]
     fill(w)
-    assert balance(w)[0][:4] == ["NVDA H27", "매수", "+0", "+4"]
-    assert balance(w)[0][5:] == ["5.00배", "$9.92"]
+    assert balance(w)[0][:4] == ["NVDA H27", "매수", "-", "매수 4"]
+    assert balance(w)[0][4:] == ["5.00배", "$1,440.16", "-$2.00", "-0.14%"]
 
 
 def test_manual_price_keeps_two_decimals(window):
@@ -214,22 +214,26 @@ def test_balance_groups_both_legs(window):
     w.side_buttons[BUY].click()
     assert balance(w) == []
     fill(w, w.active[0])
-    assert balance(w)[0][:4] == ["NVDA H27", "매수", "+1", "+0"]
-    assert balance(w)[0][5] == "5.00배" and w.warning.text()
+    assert balance(w)[0][:4] == ["NVDA H27", "매수", "매수 1", "-"]
+    assert balance(w)[0][4] == "5.00배" and w.warning.text()
     fill(w)
-    assert balance(w) == [["NVDA H27", "매수", "+1", "-3", "+12,600달러 (+70주)",
-                           "2.69배", "$12.52"]]
+    # 증거금 180.01 x 130 / 5, 마이크로 시세 전에는 손익을 지어내지 않는다
+    assert balance(w) == [["NVDA H27", "매수", "매수 1", "매도 3", "2.69배",
+                           "$4,680.26", "시세 대기", "-"]]
+    w.on_quote("XNVDAH27", D("179.99"), D("180.01"))
+    assert balance(w)[0][6:] == ["-$2.00", "-0.04%"]
     assert not w.warning.text()
 
     # 다른 종목으로 바꿔도 잔고는 남고, 보유 종목 시세로 계속 평가된다.
     w.ticker_buttons["TSLA"].click()
     w.on_quote("SNVDAH27", D("189.99"), D("190.01"))
     w.on_quote("STSLAH27", D("400.00"), D("400.02"))
-    assert balance(w)[0][4] == "+13,300달러 (+70주)"
+    w.on_quote("XNVDAH27", D("189.99"), D("190.01"))
+    assert balance(w)[0][6:] == ["+$698.00", "+14.91%"]  # 본주 +998, 마이크로 -300
     w.side_buttons[SELL].click()
     fill(w)
     assert [row[:4] for row in balance(w)] == [
-        ["NVDA H27", "매수", "+1", "-3"], ["TSLA H27", "매도", "-1", "+3"]]
+        ["NVDA H27", "매수", "매수 1", "매도 3"], ["TSLA H27", "매도", "매도 1", "매수 3"]]
 
     # 반대 버튼으로 청산하면 잔고에서 사라진다.
     w.side_buttons[BUY].click()
@@ -254,7 +258,7 @@ def test_choosing_month_switches_both_codes_and_splits_balance(window):
     fill(w)
     # 다른 월물의 반대 주문은 청산이 아니다.
     assert [row[:4] for row in balance(w)] == [
-        ["NVDA H27", "매수", "+1", "-3"], ["NVDA M27", "매도", "-1", "+3"]]
+        ["NVDA H27", "매수", "매수 1", "매도 3"], ["NVDA M27", "매도", "매도 1", "매수 3"]]
 
     w.micro_code.setEditText("XNVDAH27")
     w.subscribe()
@@ -297,7 +301,7 @@ def test_balance_survives_reconnect(window):
     broker.codes_for = lambda product: CODES[product].split(";")
     w.attach(broker)
     w.on_connected(["ACC"])
-    assert balance(w)[0][:4] == ["NVDA H27", "매수", "+1", "-3"]
+    assert balance(w)[0][:4] == ["NVDA H27", "매수", "매수 1", "매도 3"]
 
 
 def test_micro_not_sent_when_main_fails(window):
@@ -505,3 +509,61 @@ def test_practice_cancel_button(window):
     assert w.table.item(0, 4).text() == "미체결"
     assert w.table.item(1, 4).text() == "취소"
     assert not w.active[0].done
+
+
+def test_book_click_enters_side_and_price_then_ticks(window):
+    broker = kiwoom()
+    w = window(broker)
+    w.on_quote("XNVDAH27", D("179.99"), D("180.01"))
+    asks, bids = [(D("180.01"), 7), (D("180.02"), 3)], [(D("179.99"), 5)]
+    for code in w.codes():
+        w.on_depth(code, asks, bids)
+    book, micro_book = w.books
+
+    book.cellClicked.emit(3, 2)  # 매도호가 줄의 비어 있는 매수 칸
+    assert not broker.ocx.calls  # 입력만 된다
+    assert w.picked == BUY and w.order_price(BUY) == D("180.02")
+    assert w.side_buttons[BUY].isEnabled() and not w.side_buttons[SELL].isEnabled()
+    book.stepped.emit(-1)
+    w.price.stepBy(-1)
+    assert w.order_price(BUY) == D("180.00")
+    w.on_quote("SNVDAH27", D("180.05"), D("180.07"))
+    assert w.order_price(BUY) == D("180.00")  # 고른 가격은 시세를 따라가지 않는다
+    w.side_buttons[BUY].click()
+    main, micro = (c[1] for c in broker.ocx.calls)
+    assert (main[3], main[6], micro[3], micro[6]) == (2, "180.00", 1, "180.00")
+    assert w.picked is None and w.order_price(BUY) == D("180.07")
+    fill(w)
+
+    book.cellClicked.emit(5, 0)
+    assert w.picked == SELL
+    micro_book.cellClicked.emit(5, 0)  # 마이크로 매도 = 본주 매수
+    assert w.picked == BUY
+    w.release_btn.click()
+    assert w.picked is None and w.side_buttons[SELL].isEnabled()
+
+
+def test_changing_price_box_fixes_price_and_ticker_change_releases_it(window):
+    w = window(kiwoom())
+    assert w.price.value() == 180.01  # 자동일 때 현재 가격 표시
+    w.price.stepBy(1)
+    assert w.price_mode.currentIndex() == app_module.MANUAL
+    assert w.order_price(SELL) == D("180.02")
+    w.ticker_buttons["TSLA"].click()
+    assert w.price_mode.currentIndex() == app_module.TAKE
+    assert w.order_price(BUY) == 0
+
+
+def test_average_uses_fill_prices(window):
+    broker = kiwoom()
+    w = window(broker)
+    w.side_buttons[BUY].click()
+    main, micro = w.active
+    broker.apply_chejan(main.code, "1", 1, 0, 1, "체결", "", "+180.00")
+    broker.apply_chejan(micro.code, "2", 3, 2, 1, "체결", "", "180.01")
+    broker.apply_chejan(micro.code, "2", 3, 0, 3, "체결", "", "180.04")
+    assert main.average == D("180.00") and micro.average == D("180.03")
+    other = order()
+    broker.send(other)
+    broker.apply_chejan(other.code, "3", 3, 0, 3, "체결", "", "18000")
+    assert other.average == other.price  # 단위가 다른 값은 쓰지 않는다

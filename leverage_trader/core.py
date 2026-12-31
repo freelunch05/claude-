@@ -119,39 +119,76 @@ class Plan:
 
 
 @dataclass(frozen=True)
-class Position:
-    """한 종목의 본주 + 마이크로 묶음 잔고. 계약 수는 매수 +, 매도 -."""
+class Leg:
+    """한 종목코드의 순보유. qty는 매수 +, 매도 -."""
 
-    main: int
-    micro: int
+    shares: int  # 1계약당 주식 수 (본주 100, 마이크로 10)
+    qty: int = 0
+    average: Decimal = Decimal(0)
+
+    def fill(self, signed, price):
+        """체결을 반영한 (새 Leg, 실현손익$)."""
+        new, average, realized = self.qty + signed, self.average, Decimal(0)
+        if self.qty * signed < 0:
+            closing = min(abs(self.qty), abs(signed))
+            direction = 1 if self.qty > 0 else -1
+            realized = (price - average) * closing * self.shares * direction
+            if abs(signed) > abs(self.qty):
+                average = price
+        elif new:
+            average = (average * abs(self.qty) + price * abs(signed)) / abs(new)
+        return Leg(self.shares, new, average if new else Decimal(0)), realized
+
+    @property
+    def notional(self):
+        return abs(self.qty) * self.shares * self.average
+
+    def profit(self, quote):
+        """지금 상대호가로 청산할 때의 손익$. 시세가 없으면 None."""
+        if not self.qty:
+            return Decimal(0)
+        if not quote:
+            return None
+        bid, ask = quote
+        return ((bid if self.qty > 0 else ask) - self.average) * self.qty * self.shares
+
+
+@dataclass(frozen=True)
+class Position:
+    """한 종목의 본주 + 마이크로 묶음 잔고."""
+
+    main: Leg
+    micro: Leg
     base_leverage: Decimal
-    main_fee: Decimal
-    micro_fee: Decimal
-    bid: Decimal
-    ask: Decimal
+    main_quote: tuple | None
+    micro_quote: tuple | None
 
     @property
     def shares(self):
-        return self.main * 100 + self.micro * 10
-
-    @property
-    def _gross_shares(self):
-        return abs(self.main) * 100 + abs(self.micro) * 10
+        return self.main.qty * self.main.shares + self.micro.qty * self.micro.shares
 
     @property
     def side(self):
         return BUY if self.shares > 0 else SELL if self.shares < 0 else "중립"
 
     @property
-    def exposure(self):
-        return self.shares * (self.bid + self.ask) / 2
+    def margin(self):
+        """진입가 기준 두 다리의 증거금 합계 추정치 (상계 없음)."""
+        return (self.main.notional + self.micro.notional) / self.base_leverage
+
+    @property
+    def profit(self):
+        profits = (self.main.profit(self.main_quote),
+                   self.micro.profit(self.micro_quote))
+        return None if None in profits else sum(profits)
+
+    @property
+    def profit_percent(self):
+        return None if self.profit is None else self.profit / self.margin * 100
 
     @property
     def leverage(self):
         """순 익스포저 / 전체 증거금(본주 + 마이크로)."""
-        return self.base_leverage * abs(self.shares) / self._gross_shares
-
-    @property
-    def total_cost(self):
-        fees = 2 * (self.main_fee * abs(self.main) + self.micro_fee * abs(self.micro))
-        return fees + (self.ask - self.bid) * self._gross_shares
+        gross = (abs(self.main.qty) * self.main.shares
+                 + abs(self.micro.qty) * self.micro.shares)
+        return self.base_leverage * abs(self.shares) / gross

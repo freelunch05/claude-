@@ -14,7 +14,7 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from broker import KiwoomBroker, Order, SimBroker
-from core import BUY, SELL, Plan, Position, leverage_of, opposite
+from core import BUY, SELL, Leg, Plan, Position, leverage_of, opposite
 from chart import AssetChart
 from contracts import month_choices, month_part
 from history import History, Snapshot, Store, Trade
@@ -28,6 +28,7 @@ DEFAULT_TICKERS = ["NVDA", "TSLA"]
 MAX_MICRO = 4
 MICRO_ONLY = MAX_MICRO + 1  # "마이크로만" 버튼 번호
 TAKE, JOIN, MANUAL = range(3)  # 가격 방식
+GAIN, LOSS = QColor("#ff6b74"), QColor("#6ea8ff")  # 이익 빨강, 손실 파랑
 
 STYLE = """
 QWidget { background: #14171c; color: #e6e8eb; font-size: 13px; }
@@ -84,6 +85,10 @@ def label(name="", text=""):
     return widget
 
 
+def signed_dollars(value):
+    return f"{'+' if value > 0 else '-' if value < 0 else ''}${abs(value):,.2f}"
+
+
 def order_state(order):
     if order.filled >= order.qty:
         return "체결"
@@ -115,6 +120,8 @@ class Window(QWidget):
         self.marks = {}  # 잔고 평가용 마지막 시세
         self.sent = []  # 이번 실행에서 보낸 모든 주문
         self.active = []
+        self.picked = None  # 호가창에서 고른 매수/매도
+        self.auto_mode = TAKE  # 직접 입력을 풀면 돌아갈 가격 방식
         self.history, self.trades = History(), Store()
         self.funds = {}  # 통화 -> 마지막 조회값
         self.funds_new = set()  # 이번 요청에서 응답이 온 통화
@@ -216,6 +223,17 @@ class Window(QWidget):
         for w in (self.qty_label, self.main_qty, self.only_qty, QLabel("가격"),
                   self.price_mode, self.price):
             size_row.addWidget(w)
+        for text, ticks in (("▲", 1), ("▼", -1)):
+            button = QPushButton(text)
+            button.setFixedWidth(40)
+            button.setAutoRepeat(True)  # 누르고 있으면 계속 움직인다
+            button.setFocusPolicy(Qt.NoFocus)
+            button.clicked.connect(lambda _, n=ticks: self.step_price(n))
+            size_row.addWidget(button)
+        self.release_btn = QPushButton("선택 해제")
+        self.release_btn.setFocusPolicy(Qt.NoFocus)
+        self.release_btn.clicked.connect(self.release_price)
+        size_row.addWidget(self.release_btn)
         size_row.addStretch()
         leverage_box = QGroupBox("2. 레버리지")
         leverage_layout = QVBoxLayout(leverage_box)
@@ -259,10 +277,10 @@ class Window(QWidget):
 
         self.warning = label("warning")
         self.balance = make_table(
-            ["종목", "방향", "본주", "마이크로", "순 익스포저", "레버리지",
-             "예상 왕복비용"], 95)
-        for column in range(6):
-            self.balance.setColumnWidth(column, 180 if column == 4 else 90)
+            ["종목", "방향", "본주", "마이크로", "레버리지", "증거금(예상)",
+             "손익", "손익률"], 95)
+        for column, width in enumerate((100, 70, 90, 90, 90, 130, 120)):
+            self.balance.setColumnWidth(column, width)
         balance_box = QGroupBox("잔고 (이 프로그램에서 체결된 주문만)")
         QVBoxLayout(balance_box).addWidget(self.balance)
         self.table = make_table(["종목", "방향", "수량", "가격", "상태", ""], 104)
@@ -306,11 +324,12 @@ class Window(QWidget):
         layout.addWidget(self.table)
         self.resize(1110 if self.book_toggle.isChecked() else 860, 900)
 
-        self.price_mode.currentIndexChanged.connect(self.refresh)
+        self.price_mode.currentIndexChanged.connect(self.on_price_mode)
+        self.price.valueChanged.connect(self.on_price_edited)
         self.account.currentIndexChanged.connect(self.on_account_changed)
         self.show_funds()
         self.show_history()
-        for box in (self.main_qty, self.only_qty, self.price):
+        for box in (self.main_qty, self.only_qty):
             box.valueChanged.connect(self.refresh)
         self.base.valueChanged.connect(self.save_base)
         self.base.lineEdit().returnPressed.connect(self.save_base)
@@ -343,12 +362,14 @@ class Window(QWidget):
         self.books, self.book_titles = [], []
         for _ in range(2):  # 본주, 마이크로
             title, book = QLabel(), OrderBook()
-            book.price_clicked.connect(self.use_book_price)
+            book.picked.connect(
+                lambda price, side, own=book: self.pick(own, price, side))
+            book.stepped.connect(self.step_price)
             layout.addWidget(title)
             layout.addWidget(book)
             self.book_titles.append(title)
             self.books.append(book)
-        layout.addWidget(label("caption", "누른 가격이 주문 가격이 됩니다."))
+        layout.addWidget(label("caption", "왼쪽 칸 매도, 오른쪽 칸 매수로 입력\n휠이나 ↑↓ 키로 1틱씩 조절"))
         layout.addStretch()
         self.books_panel.setVisible(self.book_toggle.isChecked())
         return self.books_panel
@@ -357,9 +378,36 @@ class Window(QWidget):
         self.settings.setValue("book", "1" if shown else "0")
         self.books_panel.setVisible(shown)
 
-    def use_book_price(self, price):
+    def pick(self, book, price, side):
+        """호가창에서 누른 방향과 가격을 입력한다. 주문은 매수/매도 버튼으로 낸다."""
+        if side and book is self.books[1] and not self.micro_only:
+            side = opposite(side)  # 마이크로는 본주의 반대 방향이다
+        self.picked = side
         self.price_mode.setCurrentIndex(MANUAL)
         self.price.setValue(float(price))
+        self.price.setFocus()  # 바로 위아래 키로 조절할 수 있게
+        self.refresh()
+
+    def step_price(self, ticks):
+        if self.price.value():
+            self.price.stepBy(ticks)
+            self.price.setFocus()
+
+    def release_price(self):
+        self.picked = None
+        if self.price_mode.currentIndex() == MANUAL:
+            self.price_mode.setCurrentIndex(self.auto_mode)
+        self.refresh()
+
+    def on_price_mode(self, mode):
+        if mode != MANUAL:
+            self.auto_mode, self.picked = mode, None
+        self.refresh()
+
+    def on_price_edited(self, *_):
+        """가격을 직접 바꾸면(입력, 휠, 위아래 키) 시세를 따라가지 않게 고정한다."""
+        self.price_mode.setCurrentIndex(MANUAL)
+        self.refresh()
 
     def _build_trades(self):
         self.trade_table = make_table(
@@ -704,6 +752,7 @@ class Window(QWidget):
     def subscribe(self, *_):
         codes = self.codes()
         self.quotes.clear()
+        self.release_price()  # 다른 종목/월물에서 고른 가격을 쓰지 않도록
         # 코드를 직접 바꿨으면 월물 표시도 맞춘다. 짝이 맞지 않으면 비운다.
         self.month.setCurrentIndex(next(
             (i for i in range(self.month.count()) if self.month.itemData(i) == codes),
@@ -773,32 +822,36 @@ class Window(QWidget):
             if order.account != account or not order.filled:
                 continue
             signed = order.filled * (1 if order.side == BUY else -1)
-            entry = held.setdefault((order.ticker, order.month), {"M": 0, "X": 0})
-            entry[order.tag[0]] += signed
-            if order.tag[0] == "M" or "code" not in entry:
-                entry["code"] = order.code
-            entry["price"] = order.price
-        result = {}
-        for (ticker, month), entry in held.items():
-            if entry["M"] or entry["X"]:
-                # 아직 시세가 없으면 마지막 체결 주문의 가격으로 표시한다.
-                bid, ask = self.marks.get(
-                    entry["code"], (entry["price"], entry["price"]))
-                result[ticker, month] = Position(
-                    entry["M"], entry["X"],
-                    Decimal(str(self.settings.value(f"{ticker}/base", 5))),
-                    dec(self.main_fee), dec(self.micro_fee), bid, ask)
-        return result
+            legs, codes = held.setdefault(
+                (order.ticker, order.month), ({"M": Leg(100), "X": Leg(10)}, {}))
+            kind = order.tag[0]
+            legs[kind], _ = legs[kind].fill(signed, order.average)
+            codes[kind] = order.code
+        return {
+            (ticker, month): Position(
+                legs["M"], legs["X"],
+                Decimal(str(self.settings.value(f"{ticker}/base", 5))),
+                self.marks.get(codes.get("M")), self.marks.get(codes.get("X")))
+            for (ticker, month), (legs, codes) in held.items()
+            if legs["M"].qty or legs["X"].qty}
 
     def show_positions(self):
+        def held(qty):
+            return f"{BUY if qty > 0 else SELL} {abs(qty)}" if qty else "-"
+
         positions = self.positions()
         self.balance.setRowCount(len(positions))
         for row, ((ticker, month), p) in enumerate(positions.items()):
-            cells = (f"{ticker} {month}", p.side, f"{p.main:+d}", f"{p.micro:+d}",
-                     f"{p.exposure:+,.0f}달러 ({p.shares:+d}주)",
-                     f"{p.leverage:.2f}배", f"${p.total_cost:.2f}")
+            profit, percent = p.profit, p.profit_percent
+            cells = (f"{ticker} {month}", p.side, held(p.main.qty), held(p.micro.qty),
+                     f"{p.leverage:.2f}배", f"${p.margin:,.2f}",
+                     "시세 대기" if profit is None else signed_dollars(profit),
+                     "-" if percent is None else f"{percent:+.2f}%")
             for column, value in enumerate(cells):
-                self.balance.setItem(row, column, QTableWidgetItem(value))
+                item = QTableWidgetItem(value)
+                if column >= 6 and profit:
+                    item.setForeground(GAIN if profit > 0 else LOSS)
+                self.balance.setItem(row, column, item)
 
     def refresh(self, *_):
         for code, widget in zip(self.codes(), (self.main_quote, self.micro_quote)):
@@ -808,7 +861,15 @@ class Window(QWidget):
         self.base_notice.setText(
             "" if self.settings.contains(f"{self.ticker}/base")
             else "이 종목의 레버리지를 입력하고 Enter를 누르세요 (지금은 5배로 계산)")
-        self.price.setEnabled(self.price_mode.currentIndex() == MANUAL)
+        manual = self.price_mode.currentIndex() == MANUAL
+        live = self.order_price(BUY)
+        if not manual and live:  # 자동일 때는 현재 주문 가격을 보여준다
+            self.price.blockSignals(True)
+            self.price.setValue(float(live))
+            self.price.blockSignals(False)
+        self.release_btn.setVisible(manual)
+        for book in self.books:
+            book.mark(dec(self.price) if manual else None)
         for n in range(MAX_MICRO + 1):
             self.leverage_group.button(n).setText(
                 f"{leverage_of(dec(self.base), Decimal(n) / 10):.2f}배\n마이크로 {n}")
@@ -819,7 +880,7 @@ class Window(QWidget):
         self.main_qty.setVisible(not self.micro_only)
         self.only_qty.setVisible(self.micro_only)
 
-        p = self.plan(BUY)
+        p = self.plan(self.picked or BUY)
         self.big_leverage.setText(f"{p.leverage:.2f}배")
         legs = (f"마이크로 {p.main_qty}계약만" if self.micro_only
                 else f"본주 {p.main_qty} : 마이크로 {p.micro_qty} 반대")
@@ -850,9 +911,11 @@ class Window(QWidget):
             legs = (f"마이크로 {p.main_qty}계약만" if self.micro_only else
                     f"본주 {p.main_qty} {side} + 마이크로 {p.micro_qty} {opposite(side)}"
                     if p.micro_qty else f"본주 {p.main_qty}계약만")
-            button.setText(f"{side}  {price if price else '-'}\n{legs}")
+            mark = "▶ " if self.picked == side else ""
+            button.setText(f"{mark}{side}  {price if price else '-'}\n{legs}")
             button.setEnabled(
                 bool(self.account.currentText()) and not busy
+                and self.picked in (None, side)
                 and not self.plan(side).errors())
 
     # ---------- 주문 ----------
@@ -899,6 +962,8 @@ class Window(QWidget):
                 for rest in orders[i + 1:]:
                     rest.status, rest.done = "보내지 않음", True
                 break
+        if self.picked:
+            self.release_price()
         self.show_orders()
 
     def ask(self, orders, cautions):

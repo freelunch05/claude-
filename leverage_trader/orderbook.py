@@ -1,14 +1,18 @@
-"""5단계 호가창. 가격을 누르면 그 가격을 알린다 (주문은 나가지 않는다)."""
+"""5단계 호가창. 누른 칸의 방향과 가격을 알린다 (주문은 나가지 않는다)."""
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QHeaderView, QTableWidget, QTableWidgetItem
 
+from core import BUY, SELL
+
 LEVELS = 5
 ASK, BID = QColor("#17263f"), QColor("#3a1c22")  # 매도 파랑, 매수 빨강 (국내 관례)
+CHOSEN, DARK, INK = QColor("#ffb020"), QColor("#14171c"), QColor("#e6e8eb")
 
 
 class OrderBook(QTableWidget):
-    price_clicked = pyqtSignal(object)
+    picked = pyqtSignal(object, object)  # 가격, 방향 (왼쪽 칸 매도, 가격 칸 None, 오른쪽 칸 매수)
+    stepped = pyqtSignal(int)  # 휠: 위 +1틱, 아래 -1틱
 
     def __init__(self):
         super().__init__(LEVELS * 2, 3)
@@ -23,6 +27,7 @@ class OrderBook(QTableWidget):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setFixedHeight(24 * LEVELS * 2 + 36)
         self.prices = [None] * LEVELS * 2
+        self.marked = None  # 주문 가격으로 고른 값
         for row in range(LEVELS * 2):
             for column in range(3):
                 item = QTableWidgetItem()
@@ -41,7 +46,23 @@ class OrderBook(QTableWidget):
             side = 0 if row < LEVELS else 2
             self.item(row, 1).setText("" if price is None else str(price))
             self.item(row, side).setText("" if qty is None else f"{qty:,}")
+        self.mark(self.marked)
 
-    def _clicked(self, row, _column):
+    def mark(self, price):
+        """주문 가격과 같은 줄의 가격을 노란색으로 표시한다."""
+        self.marked = price
+        for row, own in enumerate(self.prices):
+            chosen = own is not None and own == price
+            self.item(row, 1).setBackground(
+                CHOSEN if chosen else ASK if row < LEVELS else BID)
+            self.item(row, 1).setForeground(DARK if chosen else INK)
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta:
+            self.stepped.emit(1 if delta > 0 else -1)
+        event.accept()
+
+    def _clicked(self, row, column):
         if self.prices[row] is not None:
-            self.price_clicked.emit(self.prices[row])
+            self.picked.emit(self.prices[row], (SELL, None, BUY)[column])
