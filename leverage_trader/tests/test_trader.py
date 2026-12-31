@@ -135,7 +135,7 @@ def test_sell_and_leverage_button(window):
     w = window(broker)
     w.main_qty.setValue(2)
     w.leverage_group.button(4).click()
-    assert w.big_leverage.text() == "2.14배"
+    assert w.big_leverage.text() == "약 2.1배"
     w.side_buttons[SELL].click()
     main, micro = (c[1] for c in broker.ocx.calls)
     assert (main[3], main[5], micro[3], micro[5]) == (1, 2, 2, 8)
@@ -151,13 +151,13 @@ def test_five_buttons_follow_each_tickers_leverage(window):
     w.main_fee.setValue(2.5)
     assert w.base_notice.text()  # 수수료만 바꿔서는 입력된 것으로 보지 않는다
     w.base.setValue(3)
-    assert labels() == ["3.00", "2.45", "2.00", "1.62", "1.29"]
+    assert labels() == ["3", "약 2.5", "2", "약 1.6", "약 1.3"]
     assert not w.base_notice.text()
     w.ticker_buttons["TSLA"].click()
-    assert labels() == ["5.00", "4.09", "3.33", "2.69", "2.14"]
+    assert labels() == ["5", "약 4.1", "약 3.3", "약 2.7", "약 2.1"]
     assert w.base_notice.text()
     w.ticker_buttons["NVDA"].click()
-    assert labels()[0] == "3.00"
+    assert labels()[0] == "3"
 
 
 def test_micro_only_sends_one_micro_order(window):
@@ -168,7 +168,7 @@ def test_micro_only_sends_one_micro_order(window):
     w.on_quote("XNVDAH27", D("179.97"), D("180.02"))
     w.only_qty.setValue(4)
     assert w.main_qty.value() == 1
-    assert w.big_leverage.text() == "5.00배"
+    assert w.big_leverage.text() == "5배"
     assert w.big_exposure.text() == "$7,201"  # 40주 x 180.02
     assert w.big_cost.text() == "$9.92"  # 수수료 4 x 0.99 x 2 + 스프레드 0.05 x 40
     w.side_buttons[BUY].click()
@@ -176,7 +176,7 @@ def test_micro_only_sends_one_micro_order(window):
     assert call[1][3:7] == [2, "XNVDAH27", 4, "180.02"]
     fill(w)
     assert balance(w)[0][:4] == ["NVDA H27", "매수", "-", "매수 4"]
-    assert balance(w)[0][4:] == ["5.00배", "약 $1,440", "$0.00", "+0.00%"]
+    assert balance(w)[0][4:] == ["5배", "약 $1,440", "$0.00", "+0.00%"]
 
 
 def test_manual_price_keeps_two_decimals(window):
@@ -215,10 +215,10 @@ def test_balance_groups_both_legs(window):
     assert balance(w) == []
     fill(w, w.active[0])
     assert balance(w)[0][:4] == ["NVDA H27", "매수", "매수 1", "-"]
-    assert balance(w)[0][4] == "5.00배" and w.warning.text()
+    assert balance(w)[0][4] == "5배" and w.warning.text()
     fill(w)
     # 증거금 180.01 x 130 / 5. 사자마자는 스프레드를 손실로 잡지 않는다
-    assert balance(w) == [["NVDA H27", "매수", "매수 1", "매도 3", "2.69배",
+    assert balance(w) == [["NVDA H27", "매수", "매수 1", "매도 3", "약 2.7배",
                            "약 $4,680", "$0.00", "+0.00%"]]
     w.on_quote("XNVDAH27", D("179.99"), D("180.01"))
     assert balance(w)[0][6:] == ["$0.00", "+0.00%"]

@@ -85,6 +85,11 @@ def label(name="", text=""):
     return widget
 
 
+def leverage_text(value):
+    """주문 전 배수. 딱 떨어지면 정수, 아니면 어림값임을 알 수 있게 '약'을 붙인다."""
+    return f"{value:.0f}배" if value == int(value) else f"약 {value:.1f}배"
+
+
 def signed_dollars(value):
     return f"{'+' if value > 0 else '-' if value < 0 else ''}${abs(value):,.2f}"
 
@@ -213,8 +218,8 @@ class Window(QWidget):
         self.price_mode = QComboBox()
         self.price_mode.addItems(["상대호가", "내 호가", "직접 입력"])
         self.price = money_box(0)
-        self.base = money_box(5, 2, 100, 0.5)
-        self.base.setMinimum(0.01)
+        self.base = QSpinBox()  # 증권사 표시처럼 정수
+        self.base.setRange(1, 50)
         self.base_notice = label("warning")
         base_row = QHBoxLayout()
         self.base_label = QLabel()
@@ -459,6 +464,10 @@ class Window(QWidget):
 
     def note(self, text):
         self.status.setText(f"{time.strftime('%H:%M:%S')}  {text}")
+
+    def base_of(self, ticker):
+        """종목의 본주 레버리지(정수). 입력한 적이 없으면 5배."""
+        return max(round(float(self.settings.value(f"{ticker}/base", 5))), 1)
 
     def save_base(self, *_):
         self.settings.setValue(f"{self.ticker}/base", self.base.value())
@@ -719,7 +728,7 @@ class Window(QWidget):
         self.ticker_buttons[ticker].setChecked(True)
         self.quotes.clear()
         self.base.blockSignals(True)
-        self.base.setValue(float(self.settings.value(f"{ticker}/base", 5)))
+        self.base.setValue(self.base_of(ticker))
         self.base.blockSignals(False)
         found = {}
         for prefix, box in (("S", self.main_code), ("X", self.micro_code)):
@@ -816,11 +825,11 @@ class Window(QWidget):
         if self.micro_only:  # 틱 가치와 수수료가 마이크로 값인 한 다리 주문
             return Plan(
                 side, self.only_qty.value(), 0, self.order_price(side),
-                dec(self.base), dec(self.micro_fee), Decimal(0), bid, ask,
+                Decimal(self.base.value()), dec(self.micro_fee), Decimal(0), bid, ask,
                 main_tick_value=Decimal("0.1"))
         return Plan(
             side, self.main_qty.value(), self.main_qty.value() * self.micro_per_main,
-            self.order_price(side), dec(self.base), dec(self.main_fee),
+            self.order_price(side), Decimal(self.base.value()), dec(self.main_fee),
             dec(self.micro_fee), bid, ask)
 
     def positions(self):
@@ -838,7 +847,7 @@ class Window(QWidget):
         positions = {
             (ticker, month): Position(
                 legs["M"], legs["X"],
-                Decimal(str(self.settings.value(f"{ticker}/base", 5))),
+                Decimal(self.base_of(ticker)),
                 *(mark_price(self.lasts.get(codes.get(k)),
                              self.marks.get(codes.get(k))) for k in "MX"))
             for (ticker, month), (legs, codes) in held.items()
@@ -855,7 +864,7 @@ class Window(QWidget):
         for row, ((ticker, month), p) in enumerate(positions.items()):
             profit, percent = p.profit, p.profit_percent
             cells = (f"{ticker} {month}", p.side, held(p.main.qty), held(p.micro.qty),
-                     f"{p.leverage:.2f}배",
+                     f"{p.leverage:.2f}배" if p.real_margin else leverage_text(p.leverage),
                      f"${p.margin:,.2f}" if p.real_margin else f"약 ${p.margin:,.0f}",
                      "시세 대기" if profit is None else signed_dollars(profit),
                      "-" if percent is None else f"{percent:+.2f}%")
@@ -882,18 +891,19 @@ class Window(QWidget):
         self.release_btn.setVisible(manual)
         for book in self.books:
             book.mark(dec(self.price) if manual else None)
+        base = Decimal(self.base.value())
         for n in range(MAX_MICRO + 1):
             self.leverage_group.button(n).setText(
-                f"{leverage_of(dec(self.base), Decimal(n) / 10):.2f}배\n마이크로 {n}")
+                leverage_text(leverage_of(base, Decimal(n) / 10)) + f"\n마이크로 {n}")
         self.leverage_group.button(MICRO_ONLY).setText(
-            f"{dec(self.base):.2f}배\n마이크로만")
+            f"{leverage_text(base)}\n마이크로만")
         self.qty_label.setText(
             "마이크로 계약 수" if self.micro_only else "본주 계약 수")
         self.main_qty.setVisible(not self.micro_only)
         self.only_qty.setVisible(self.micro_only)
 
         p = self.plan(self.picked or BUY)
-        self.big_leverage.setText(f"{p.leverage:.2f}배")
+        self.big_leverage.setText(leverage_text(p.leverage))
         legs = (f"마이크로 {p.main_qty}계약만" if self.micro_only
                 else f"본주 {p.main_qty} : 마이크로 {p.micro_qty} 반대")
         self.sub_leverage.setText(
