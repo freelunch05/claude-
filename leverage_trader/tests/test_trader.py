@@ -336,11 +336,13 @@ def test_missing_funds_are_not_shown_as_numbers(window):
     w.verified.setChecked(True)
 
     def answer(name, *args):
-        return {"통화코드": "USD", "외화예수금": "0000012345.67"}.get(args[-1], "")
+        return {"통화코드": "USD", "외화예수금": "0000012345.67",
+                "주문가능금액": "8000"}.get(args[-1], "")
 
     broker.ocx.dynamicCall = answer
     broker._on_tr("3002", "계좌|ACC|USD", "opw30009", "rec")
     assert w.fund_labels["usd"].text() == "$12,345.67"
+    assert w.fund_labels["available"].text() == "$8,000.00"
     assert w.fund_labels["krw"].text() == "조회 안 됨"
     assert w.fund_labels["margin"].text() == "조회 안 됨"
     assert w.fund_labels["total"].text() == "-"
@@ -390,6 +392,8 @@ def test_practice_mode_end_to_end(window):
     w.broker.step()
     w.request_funds()
     assert w.fund_labels["usd"].text() == "$9,998.01"
+    margin = 100 * w.active[0].price / 5
+    assert w.fund_labels["available"].text() == f"${D('9998.01') - margin:,.2f}"
     assert w.trades.path is None and w.history.path is None
     assert len(w.history.items) == 2
     w.chart.grab()

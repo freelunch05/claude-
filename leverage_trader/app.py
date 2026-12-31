@@ -298,7 +298,8 @@ class Window(QWidget):
         grid = QGridLayout()
         self.fund_labels = {}
         titles = (("krw", "원화"), ("usd", "달러"), ("total", "총 자산"),
-                  ("margin", "묶인 증거금"), ("maintenance", "필요 유지증거금"))
+                  ("margin", "묶인 증거금"), ("maintenance", "필요 유지증거금"),
+                  ("available", "주문 가능(달러)"))
         for column, (key, title) in enumerate(titles):
             grid.addWidget(label("caption", title), 0, column)
             self.fund_labels[key] = label("money", "-")
@@ -414,15 +415,15 @@ class Window(QWidget):
             self.record_assets()
 
     def assets(self):
-        """(원화, 달러, 묶인 증거금$, 유지증거금$). 모르는 값은 None."""
+        """(원화, 달러, 묶인 증거금$, 유지증거금$, 주문가능$). 모르는 값은 None."""
         krw, usd = self.funds.get("KRW", {}), self.funds.get("USD", {})
         divide = 100 if self.usd_unit.currentIndex() and not self.practice else 1
         dollars = [None if usd.get(k) is None else usd[k] / divide
-                   for k in ("deposit", "margin", "maintenance")]
+                   for k in ("deposit", "margin", "maintenance", "available")]
         return (krw.get("deposit"), *dollars)
 
     def show_funds(self):
-        krw, usd, margin, maintenance = self.assets()
+        krw, usd, margin, maintenance, available = self.assets()
         rate = dec(self.rate)
         total = (krw + usd * rate
                  if krw is not None and usd is not None and rate else None)
@@ -433,6 +434,7 @@ class Window(QWidget):
             "margin": missing if margin is None else f"${margin:,.2f}",
             "maintenance":
                 missing if maintenance is None else f"${maintenance:,.2f}",
+            "available": missing if available is None else f"${available:,.2f}",
             "total": "-" if total is None else f"₩{total:,.0f}",
         }
         for key, text in texts.items():

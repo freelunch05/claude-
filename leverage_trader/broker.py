@@ -32,7 +32,7 @@ class Broker(QObject):
     quote = pyqtSignal(str, object, object)  # 종목코드, 매수1호가, 매도1호가
     order_changed = pyqtSignal(object)
     message = pyqtSignal(str)
-    # 계좌, 통화(KRW/USD), {"deposit", "margin", "maintenance"} (못 찾은 값은 None)
+    # 계좌, 통화(KRW/USD), {"deposit", "margin", "maintenance", "available"} (못 찾은 값은 None)
     funds = pyqtSignal(str, str, dict)
 
     def __init__(self):
@@ -103,10 +103,12 @@ class SimBroker(Broker):
         gross = sum(abs(q) * price * shares for q, price, shares in self.held.values()) + Decimal(0)
         zero = Decimal(0)
         self.funds.emit(account, "KRW", {
-            "deposit": Decimal(10_000_000), "margin": zero, "maintenance": zero})
+            "deposit": Decimal(10_000_000), "margin": zero, "maintenance": zero,
+            "available": Decimal(10_000_000)})
         self.funds.emit(account, "USD", {  # 5배, 유지증거금 90%로 가정한 연습값
             "deposit": self.cash, "margin": gross / 5,
-            "maintenance": gross / 5 * Decimal("0.9")})
+            "maintenance": gross / 5 * Decimal("0.9"),
+            "available": max(self.cash - gross / 5, zero)})
 
     def send(self, order):
         order.order_no, order.status = str(len(self.orders) + 1), "접수"
@@ -137,6 +139,7 @@ class KiwoomBroker(Broker):
         "deposit": ("외화예수금", "예수금", "예수금액"),
         "margin": ("위탁증거금", "주문증거금", "증거금"),
         "maintenance": ("유지증거금",),
+        "available": ("주문가능금액", "주문가능금", "주문가능현금"),
     }
     FID_ASK1, FID_BID1 = 41, 51
     CHEJAN_CODE, CHEJAN_ORDER_NO, CHEJAN_QTY = 9001, 9203, 900
